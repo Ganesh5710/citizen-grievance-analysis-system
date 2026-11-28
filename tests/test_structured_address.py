@@ -479,6 +479,27 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
         self.assertEqual(at2.session_state["cit_addr_dist_0"], self.krishna_id)
         self.assertIsNotNone(at2.session_state["cit_addr_area_0"])
 
+    def test_10_all_roles_render_cleanly_in_apptest(self):
+        app_file = str(Path(__file__).resolve().parents[1] / "app.py")
+        sa_active = {**self.sa, "must_change_password": False}
+        for role_lbl, actor in (
+            ("anon", None),
+            ("user", self.cit1),
+            ("employee", self.emp_guntur),
+            ("admin", self.adm_guntur),
+            ("super_admin", sa_active),
+        ):
+            with self.subTest(role=role_lbl):
+                at = AppTest.from_file(app_file, default_timeout=25)
+                if actor is not None:
+                    at.session_state["user"] = actor
+                at.run()
+                self.assertEqual(
+                    len(at.exception),
+                    0,
+                    f"{role_lbl} raised UI exception(s): {[e.message for e in at.exception]}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

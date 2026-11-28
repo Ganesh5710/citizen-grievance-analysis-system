@@ -1603,7 +1603,7 @@ def render_performance_tab(user: dict) -> None:
         dist_map = {"All": None, **{d["name"]: d["id"] for d in scope_dists}}
         sel_dist_lbl = fc3.selectbox("District", options=list(dist_map.keys()), key=f"perf_exp_dist_{user['id']}")
 
-        dept_opts = get_all_departments()
+        dept_opts = get_all_departments(user)
         if user.get("role") == "admin" and user.get("department_id") is not None:
             dept_opts = [d for d in dept_opts if int(d["id"]) == int(user["department_id"])]
         dept_map = {"All": None, **{d["name"]: d["id"] for d in dept_opts}}
