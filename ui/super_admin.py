@@ -855,10 +855,22 @@ def _render_admin_oversight_tab(user: dict) -> None:
         return
 
     unread_esc = get_super_admin_notifications(user, unread_only=True, limit=100)
-    m1, m2, m3 = st.columns(3)
+    from notifications.service import get_email_quota_status
+
+    quota = get_email_quota_status()
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Managed Admins", len(admin_rows))
     m2.metric("Unread Escalation Alerts", len(unread_esc))
     m3.metric("Total Overdue in Admin Scopes", sum(r["overdue_in_district"] for r in admin_rows))
+    m4.metric(
+        "Email Quota Today",
+        f"{quota['sent_today']} / {quota['daily_limit']}",
+        delta=f"{quota['percent_used']}% used",
+    )
+    if quota["exhausted"]:
+        st.error("Daily email limit reached (100%). Email delivery is paused until tomorrow UTC.")
+    elif quota["non_essential_paused"]:
+        st.warning("Email quota >= 90%. Non-essential alerts paused; OTP & password reset emails remain active.")
 
     if admin_rows:
         st.dataframe(

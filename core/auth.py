@@ -55,6 +55,7 @@ SELECT u.id,
        u.employee_id,
        u.needs_jurisdiction,
        u.mobile_verified,
+       u.last_otp_at,
        u.created_at
 FROM users u
 LEFT JOIN departments d ON d.id = u.department_id
@@ -122,13 +123,27 @@ def _validate_registration_inputs(username: str, full_name: str, password: str) 
     return clean_username, clean_full_name
 
 
+def normalize_indian_mobile(phone: str | None) -> str:
+    """
+    Validate and normalize an Indian mobile number to E.164 format (+91XXXXXXXXXX).
+    Returns '' for empty input. Rejects malformed/non-Indian lengths.
+    """
+    raw = sanitize_text(phone or "", max_length=30, field_name="Phone").strip()
+    if not raw:
+        return ""
+    digits = "".join(_PHONE_DIGITS_RE.findall(raw))
+    if len(digits) == 10 and digits[0] in "6789":
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91") and digits[2] in "6789":
+        return f"+{digits}"
+    if len(digits) == 11 and digits.startswith("0") and digits[1] in "6789":
+        return f"+91{digits[1:]}"
+    raise ValueError("Mobile number must be a valid 10-digit Indian number (normalized to +91XXXXXXXXXX).")
+
+
 def _validate_contact_fields(phone: str | None, email: str | None) -> tuple[str, str]:
-    clean_phone = sanitize_text(phone or "", max_length=30, field_name="Phone")
-    clean_email = sanitize_text(email or "", max_length=120, field_name="Email")
-    if clean_phone:
-        digits = _PHONE_DIGITS_RE.findall(clean_phone)
-        if len(digits) < 7 or len(digits) > 15:
-            raise ValueError("Phone number must contain between 7 and 15 digits.")
+    clean_phone = normalize_indian_mobile(phone)
+    clean_email = sanitize_text(email or "", max_length=120, field_name="Email").strip().lower()
     if clean_email and not _EMAIL_RE.match(clean_email):
         raise ValueError("Email address format is invalid.")
     return clean_phone, clean_email
@@ -160,6 +175,7 @@ def _row_to_user(row: sqlite3.Row) -> dict:
         "employee_id":          row["employee_id"] if "employee_id" in keys else "",
         "needs_jurisdiction":   bool(row["needs_jurisdiction"]) if "needs_jurisdiction" in keys else False,
         "mobile_verified":      bool(row["mobile_verified"]) if "mobile_verified" in keys else False,
+        "last_otp_at":          row["last_otp_at"] if "last_otp_at" in keys else None,
         "jurisdiction_unit_ids": [],
         "jurisdiction_units":   [],
         "town_village_ids":     [],
@@ -322,14 +338,14 @@ def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt
     max_attempts = get_env_int("CGS_LOCKOUT_MAX_ATTEMPTS", 5)
     lock_minutes = get_env_int("CGS_LOCKOUT_MINUTES", 5)
     now_str = _fmt_dt(now_dt)
+    key = clean_username.lower()
 
     attempt_row = conn.execute(
-        "SELECT failed_count, locked_until FROM login_attempts WHERE username = ?",
-        (clean_username,),
+        "SELECT failed_count, locked_until FROM login_attempts WHERE lower(username) = ?",
+        (key,),
     ).fetchone()
     prev_locked = _parse_dt(attempt_row["locked_until"]) if attempt_row else None
     if attempt_row and prev_locked is not None and now_dt >= prev_locked:
-        # Lock window expired; start fresh count from 1
         new_count = 1
     else:
         new_count = (int(attempt_row["failed_count"]) if attempt_row else 0) + 1
@@ -337,7 +353,7 @@ def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt
     locked_until_str = None
     if new_count >= max_attempts:
         locked_until_str = _fmt_dt(now_dt + timedelta(minutes=lock_minutes))
-        _logger.warning("Login locked for username '%s' after %d failed attempts.", clean_username, new_count)
+        _logger.warning("Login locked for identifier '%s' after %d failed attempts.", key, new_count)
 
     conn.execute(
         """
@@ -348,32 +364,35 @@ def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt
             locked_until = excluded.locked_until,
             last_attempt_at = excluded.last_attempt_at
         """,
-        (clean_username, new_count, locked_until_str, now_str),
+        (key, new_count, locked_until_str, now_str),
     )
     conn.execute(
-        "UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE username = ?",
-        (new_count, locked_until_str, clean_username),
+        "UPDATE users SET failed_login_attempts = ?, locked_until = ? "
+        "WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
+        (new_count, locked_until_str, key, key),
     )
 
 
 def _clear_failed_attempts(conn: sqlite3.Connection, clean_username: str) -> None:
-    conn.execute("DELETE FROM login_attempts WHERE username = ?", (clean_username,))
+    key = clean_username.lower()
+    conn.execute("DELETE FROM login_attempts WHERE lower(username) = ?", (key,))
     conn.execute(
-        "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE username = ?",
-        (clean_username,),
+        "UPDATE users SET failed_login_attempts = 0, locked_until = NULL "
+        "WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
+        (key, key),
     )
 
 
 def is_login_locked(username: str, now: datetime | None = None) -> bool:
-    """Return True if username is currently inside a login lockout window."""
+    """Return True if username or email is currently inside a login lockout window."""
     if not isinstance(username, str) or not username.strip():
         return False
-    clean_username = username.strip()
+    key = username.strip().lower()
     now_dt = _utc_now(now)
     with closing(get_connection()) as conn:
         row = conn.execute(
-            "SELECT locked_until FROM login_attempts WHERE username = ?",
-            (clean_username,),
+            "SELECT locked_until FROM login_attempts WHERE lower(username) = ?",
+            (key,),
         ).fetchone()
     if row is None or not row["locked_until"]:
         return False
@@ -393,21 +412,45 @@ def register(
     phone: str = "",
     email: str = "",
     preferred_language: str = "en",
+    *,
+    require_email: bool = False,
 ) -> dict:
-    """Public sign-up — always creates role='user'."""
+    """
+    Public sign-up — always creates role='user'.
+    Enforces unique non-empty email, E.164 Indian mobile normalization (mobile_verified=0),
+    and surfaces non-blocking duplicate mobile warnings for citizens.
+    """
     clean_username, clean_full_name = _validate_registration_inputs(username, full_name, password)
     clean_phone, clean_email = _validate_contact_fields(phone, email)
+    if require_email and not clean_email:
+        raise ValueError("A valid email address is required for registration.")
     lang = preferred_language if preferred_language in _VALID_LANGS else "en"
     pw_hash, salt = hash_password(password)
+    dup_phone_warning = False
 
     try:
         with closing(get_connection()) as conn, conn:
+            if clean_email:
+                dup_email = conn.execute(
+                    "SELECT 1 FROM users WHERE lower(email) = lower(?) AND anonymized_at IS NULL",
+                    (clean_email,),
+                ).fetchone()
+                if dup_email is not None:
+                    raise ValueError("An account with this email address already exists.")
+            if clean_phone:
+                dup_mob = conn.execute(
+                    "SELECT 1 FROM users WHERE phone = ? AND anonymized_at IS NULL LIMIT 1",
+                    (clean_phone,),
+                ).fetchone()
+                dup_phone_warning = dup_mob is not None
+
             cursor = conn.execute(
                 """
                 INSERT INTO users
                     (username, full_name, password_hash, salt, role, department_id,
-                     is_active, must_change_password, preferred_language, phone, email, email_notifications)
-                VALUES (?, ?, ?, ?, 'user', NULL, 1, 0, ?, ?, ?, 1)
+                     is_active, must_change_password, preferred_language, phone, mobile_verified,
+                     email, email_notifications)
+                VALUES (?, ?, ?, ?, 'user', NULL, 1, 0, ?, ?, 0, ?, 1)
                 """,
                 (clean_username, clean_full_name, pw_hash, salt, lang, clean_phone, clean_email),
             )
@@ -416,57 +459,61 @@ def register(
     except sqlite3.IntegrityError:
         raise ValueError(f"Username '{clean_username}' is already taken.")
 
-    return _row_to_user(row)
+    user_dict = _row_to_user(row)
+    if dup_phone_warning:
+        user_dict["warning_duplicate_mobile"] = True
+    return user_dict
 
 
 def login(username: str, password: str, now: datetime | None = None) -> dict | None:
     """
-    Authenticate user with constant-time check and 5-failure/5-minute rate limiting.
-    Never reveals whether username or password was wrong.
+    Authenticate user by username OR email with constant-time check and 5-failure/5-minute
+    rate limiting. Never reveals whether identifier or password was wrong.
     """
     if not isinstance(username, str) or not isinstance(password, str):
         return None
-    clean_username = username.strip()
-    if not clean_username or not password:
+    clean_identifier = username.strip()
+    if not clean_identifier or not password:
         return None
 
     now_dt = _utc_now(now)
 
     with closing(get_connection()) as conn, conn:
         attempt = conn.execute(
-            "SELECT locked_until FROM login_attempts WHERE username = ?",
-            (clean_username,),
+            "SELECT locked_until FROM login_attempts WHERE lower(username) = lower(?)",
+            (clean_identifier,),
         ).fetchone()
         if attempt and attempt["locked_until"]:
             locked_dt = _parse_dt(attempt["locked_until"])
             if locked_dt is not None and now_dt < locked_dt:
-                # Constant-time dummy work even when locked
                 verify_password(password, "0" * 64, "00" * 32)
                 return None
 
         row = conn.execute(
-            _USER_SELECT + " WHERE u.username = ?",
-            (clean_username,),
+            _USER_SELECT
+            + " WHERE lower(u.username) = lower(?) OR (u.email != '' AND lower(u.email) = lower(?))",
+            (clean_identifier, clean_identifier),
         ).fetchone()
 
         if row is None:
             verify_password(password, "0" * 64, "00" * 32)
-            _record_failed_attempt(conn, clean_username, now_dt)
+            _record_failed_attempt(conn, clean_identifier, now_dt)
             return None
 
         if not verify_password(password, row["password_hash"], row["salt"]):
-            _record_failed_attempt(conn, clean_username, now_dt)
+            _record_failed_attempt(conn, clean_identifier, now_dt)
             return None
 
         if not row["is_active"]:
             return None
 
-        _clear_failed_attempts(conn, clean_username)
+        _clear_failed_attempts(conn, clean_identifier)
+        _clear_failed_attempts(conn, row["username"])
         return _hydrate_user_in_conn(conn, row)
 
 
 def change_own_password(user: dict | None, current_password: str, new_password: str) -> dict:
-    """Allow an authenticated user (e.g., after temporary password reset) to set a new password."""
+    """Allow an authenticated user to set a new password and revoke all prior sessions."""
     if not isinstance(user, dict) or "id" not in user:
         raise PermissionError("Authentication required to change password.")
     if not isinstance(new_password, str) or len(new_password) < 8:
@@ -488,9 +535,9 @@ def change_own_password(user: dict | None, current_password: str, new_password: 
             "UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE id = ?",
             (pw_hash, salt, user["id"]),
         )
+        revoke_all_user_sessions_in_conn(conn, user["id"])
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user["id"],)).fetchone()
-
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def update_own_preferences(
@@ -516,6 +563,13 @@ def update_own_preferences(
             row["email"] if email is None else email,
         )
         email_changed = (email is not None) and (clean_email.lower() != (row["email"] or "").lower())
+        if email_changed and clean_email:
+            dup = conn.execute(
+                "SELECT 1 FROM users WHERE lower(email) = lower(?) AND id != ? AND anonymized_at IS NULL",
+                (clean_email, user["id"]),
+            ).fetchone()
+            if dup is not None:
+                raise ValueError("An account with this email address already exists.")
         verified_val = 0 if email_changed else int(row["email_verified"] or 0)
         email_notif = (
             (1 if email_notifications else 0)
@@ -856,6 +910,8 @@ def set_user_active(actor: dict | None, target_user_id: int, is_active: bool) ->
             "UPDATE users SET is_active = ? WHERE id = ?",
             (1 if is_active else 0, target_user_id),
         )
+        if not is_active:
+            revoke_all_user_sessions_in_conn(conn, target_user_id, now_str=now_str)
         _write_audit_log(
             conn,
             actor,
@@ -1665,6 +1721,7 @@ def confirm_password_reset(
             "UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE id = ?",
             (pw_hash, pw_salt, user_row["id"]),
         )
+        revoke_all_user_sessions_in_conn(conn, user_row["id"], now_str=now_str)
         _clear_failed_attempts(conn, user_row["username"])
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_row["id"],)).fetchone()
     return _row_to_user(updated)
@@ -2239,3 +2296,466 @@ def get_audit_logs(
             (*params, int(limit)),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Master Spec: Persistent Sessions, Email OTP & Email Change
+# ---------------------------------------------------------------------------
+
+
+def revoke_all_user_sessions_in_conn(
+    conn: sqlite3.Connection,
+    user_id: int,
+    *,
+    now_str: str = "",
+) -> None:
+    """Revoke every active persistent server-side session for a user."""
+    ts = now_str or _fmt_dt(_utc_now())
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+        (ts, int(user_id)),
+    )
+
+
+def create_persistent_session(
+    user_id: int,
+    *,
+    device_id: str = "",
+    ip_address: str = "",
+    ttl_hours: int = 12,
+    now: datetime | None = None,
+) -> str:
+    """
+    Create a persistent server-side session with hashed secret in `sessions`.
+    Returns opaque token `<session_id>.<secret>` safe to persist across page refresh.
+    """
+    import secrets
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+    exp_str = _fmt_dt(now_dt + timedelta(hours=max(1, int(ttl_hours))))
+    raw_secret = secrets.token_urlsafe(32)
+    t_hash, t_salt = hash_password(raw_secret)
+    clean_dev = sanitize_text(device_id or "", max_length=120, field_name="Device ID")
+    clean_ip = sanitize_text(ip_address or "", max_length=64, field_name="IP address")
+
+    with closing(get_connection()) as conn, conn:
+        cur = conn.execute(
+            """
+            INSERT INTO sessions
+                (user_id, token_hash, token_salt, device_id, ip_address, expires_at, revoked_at, last_seen_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (int(user_id), t_hash, t_salt, clean_dev, clean_ip, exp_str, now_str, now_str),
+        )
+        sid = int(cur.lastrowid)
+    return f"{sid}.{raw_secret}"
+
+
+def restore_session_from_token(raw_token: str | None, *, now: datetime | None = None) -> dict | None:
+    """
+    Validate an opaque `<session_id>.<secret>` session token against `sessions`:
+      - rejects unknown, revoked, expired, idle-timed-out, or inactive user sessions
+      - updates `last_seen_at` on success and returns hydrated user dict
+    """
+    if not isinstance(raw_token, str) or "." not in raw_token:
+        return None
+    sid_part, secret = raw_token.strip().split(".", 1)
+    if not sid_part.isdigit() or len(secret) < 16:
+        return None
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+
+    with closing(get_connection()) as conn, conn:
+        srow = conn.execute(
+            "SELECT * FROM sessions WHERE id = ?",
+            (int(sid_part),),
+        ).fetchone()
+        if srow is None or srow["revoked_at"] is not None:
+            return None
+        exp_dt = _parse_dt(srow["expires_at"])
+        if exp_dt is None or exp_dt <= now_dt:
+            return None
+        if is_session_expired(srow["last_seen_at"], now=now_dt):
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE id = ?",
+                (now_str, int(sid_part)),
+            )
+            return None
+        if not verify_password(secret, srow["token_hash"], srow["token_salt"]):
+            return None
+
+        urow = conn.execute(
+            _USER_SELECT + " WHERE u.id = ? AND u.is_active = 1",
+            (int(srow["user_id"]),),
+        ).fetchone()
+        if urow is None:
+            conn.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE id = ?",
+                (now_str, int(sid_part)),
+            )
+            return None
+
+        conn.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (now_str, int(sid_part)),
+        )
+        user_dict = _hydrate_user_in_conn(conn, urow)
+        user_dict["_session_device_id"] = srow["device_id"] or ""
+        return user_dict
+
+
+def revoke_session_token(raw_token: str | None, *, now: datetime | None = None) -> None:
+    """Revoke a specific session token cleanly (used on Logout)."""
+    if not isinstance(raw_token, str) or "." not in raw_token:
+        return
+    sid_part, _ = raw_token.strip().split(".", 1)
+    if not sid_part.isdigit():
+        return
+    now_str = _fmt_dt(_utc_now(now))
+    with closing(get_connection()) as conn, conn:
+        conn.execute(
+            "UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            (now_str, int(sid_part)),
+        )
+
+
+def requires_login_otp(
+    user: dict | None,
+    *,
+    device_id: str = "",
+    now: datetime | None = None,
+) -> bool:
+    """
+    Phase 2 staff OTP policy:
+      - state_head, super_admin, admin: ALWAYS require Email OTP on login
+      - employee: require OTP when never verified before, >14 days since last_otp_at,
+        or logging in from an unrecognized device_id
+      - user (citizen): False (password + email suffices once email verified)
+    """
+    if not isinstance(user, dict):
+        return False
+    role = user.get("role", "user")
+    if role in ("state_head", "super_admin", "admin"):
+        return True
+    if role == "employee":
+        last_dt = _parse_dt(user.get("last_otp_at"))
+        now_dt = _utc_now(now)
+        if last_dt is None or (now_dt - last_dt).total_seconds() > 14 * 86400:
+            return True
+        if device_id:
+            with closing(get_connection()) as conn:
+                known = conn.execute(
+                    "SELECT 1 FROM sessions WHERE user_id = ? AND device_id = ? LIMIT 1",
+                    (int(user["id"]), device_id.strip()),
+                ).fetchone()
+            if known is None:
+                return True
+        return False
+    return False
+
+
+def send_email_otp(
+    email: str,
+    purpose: str,
+    *,
+    user_id: int | None = None,
+    ip_address: str = "",
+    ttl_minutes: int | None = None,
+    now: datetime | None = None,
+    smtp_sender=None,
+) -> dict:
+    """
+    Issue a hashed 6-digit single-use Email OTP with:
+      - 60-second resend cooldown
+      - per-email hourly rate limit (default 5/hr) & per-IP hourly limit (default 20/hr)
+      - Brevo daily quota guard (is_essential=True)
+      - NEVER logs OTPs in live SMTP mode
+    """
+    import secrets
+    from notifications.service import reserve_email_send_slot_in_conn
+
+    valid_purposes = ("signup", "login_staff", "password_reset", "email_change")
+    if purpose not in valid_purposes:
+        raise ValueError(f"Unsupported OTP purpose '{purpose}'.")
+
+    _, clean_email = _validate_contact_fields("", email)
+    if not clean_email:
+        raise ValueError("A valid email address is required.")
+
+    eff_ttl = int(ttl_minutes) if ttl_minutes is not None else (15 if purpose == "password_reset" else 10)
+    cooldown_sec = get_env_int("CGS_OTP_RESEND_COOLDOWN_SECONDS", 60)
+    max_per_hr = get_env_int("CGS_OTP_EMAIL_RATE_LIMIT_PER_HOUR", 5)
+    max_ip_hr = get_env_int("CGS_OTP_IP_RATE_LIMIT_PER_HOUR", 20)
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+    one_hr_ago_str = _fmt_dt(now_dt - timedelta(hours=1))
+    exp_str = _fmt_dt(now_dt + timedelta(minutes=eff_ttl))
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    c_hash, c_salt = hash_password(code)
+    clean_ip = sanitize_text(ip_address or "", max_length=64, field_name="IP address")
+
+    with closing(get_connection()) as conn, conn:
+        last_row = conn.execute(
+            "SELECT created_at FROM email_otps WHERE lower(email) = ? AND purpose = ? ORDER BY id DESC LIMIT 1",
+            (clean_email, purpose),
+        ).fetchone()
+        if last_row is not None:
+            last_dt = _parse_dt(last_row["created_at"])
+            if last_dt is not None:
+                elapsed = (now_dt - last_dt).total_seconds()
+                if elapsed < cooldown_sec:
+                    wait_s = max(1, int(cooldown_sec - elapsed))
+                    raise ValueError(f"Please wait {wait_s} second(s) before requesting another verification code.")
+
+        recent_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM email_otps WHERE lower(email) = ? AND created_at >= ?",
+                (clean_email, one_hr_ago_str),
+            ).fetchone()[0]
+        )
+        if recent_cnt >= max_per_hr:
+            raise ValueError("Too many verification code requests for this email. Please try again later.")
+
+        if clean_ip:
+            ip_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM email_send_logs WHERE ip_address = ? AND created_at >= ?",
+                    (clean_ip, one_hr_ago_str),
+                ).fetchone()[0]
+            )
+            if ip_cnt >= max_ip_hr:
+                raise ValueError("Too many verification requests from this network address. Please try again later.")
+
+        reserve_email_send_slot_in_conn(
+            conn,
+            clean_email,
+            purpose=f"otp_{purpose}",
+            is_essential=True,
+            ip_address=clean_ip,
+            now=now_dt,
+        )
+
+        # Invalidate prior unused OTPs for same email + purpose
+        conn.execute(
+            "UPDATE email_otps SET used_at = ? WHERE lower(email) = ? AND purpose = ? AND used_at IS NULL",
+            (now_str, clean_email, purpose),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_otps
+                (user_id, email, purpose, otp_hash, otp_salt, attempts, max_attempts, expires_at, used_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, 5, ?, NULL, ?)
+            """,
+            (user_id, clean_email, purpose, c_hash, c_salt, exp_str, now_str),
+        )
+
+    smtp_mode = get_env_str("SMTP_MODE", "console").strip().lower() or "console"
+    subject = "Verification Code - Citizen Grievance Portal"
+    body = (
+        f"Your 6-digit verification code ({purpose.replace('_', ' ')}) is: {code}\n"
+        f"This code expires in {eff_ttl} minutes and allows at most 5 attempts."
+    )
+    if smtp_sender is not None:
+        smtp_sender(clean_email, subject, body)
+        delivery_mode = "smtp"
+    elif smtp_mode != "console":
+        from notifications.service import _send_via_smtp
+
+        _send_via_smtp(clean_email, subject, body)
+        delivery_mode = "smtp"
+    else:
+        delivery_mode = "console"
+
+    return {
+        "email": clean_email,
+        "purpose": purpose,
+        "expires_at": exp_str,
+        "delivery_mode": delivery_mode,
+        "dev_otp": code if delivery_mode == "console" else "",
+    }
+
+
+def verify_email_otp(
+    email: str,
+    purpose: str,
+    code: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Verify a 6-digit hashed Email OTP using constant-time verification.
+    Enforces max 5 attempts, expiry, single-use, and generic invalid/expired error message.
+    """
+    _, clean_email = _validate_contact_fields("", email)
+    clean_code = sanitize_text(code or "", max_length=20, field_name="OTP").strip()
+    if not clean_email or not clean_code:
+        raise ValueError("Invalid or expired verification code.")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+    err_msg: str | None = None
+    verified_user_id: int | None = None
+
+    with closing(get_connection()) as conn, conn:
+        row = conn.execute(
+            """
+            SELECT * FROM email_otps
+            WHERE lower(email) = ? AND purpose = ? AND used_at IS NULL
+            ORDER BY id DESC LIMIT 1
+            """,
+            (clean_email, purpose),
+        ).fetchone()
+        if row is None:
+            verify_password(clean_code, "0" * 64, "00" * 32)
+            err_msg = "Invalid or expired verification code."
+        else:
+            exp_dt = _parse_dt(row["expires_at"])
+            if exp_dt is None or exp_dt <= now_dt:
+                conn.execute("UPDATE email_otps SET used_at = ? WHERE id = ?", (now_str, row["id"]))
+                verify_password(clean_code, "0" * 64, "00" * 32)
+                err_msg = "Invalid or expired verification code."
+            elif int(row["attempts"]) >= int(row["max_attempts"]):
+                conn.execute("UPDATE email_otps SET used_at = ? WHERE id = ?", (now_str, row["id"]))
+                verify_password(clean_code, "0" * 64, "00" * 32)
+                err_msg = "Too many failed attempts. Please request a new verification code."
+            elif not verify_password(clean_code, row["otp_hash"], row["otp_salt"]):
+                new_att = int(row["attempts"]) + 1
+                if new_att >= int(row["max_attempts"]):
+                    conn.execute(
+                        "UPDATE email_otps SET attempts = ?, used_at = ? WHERE id = ?",
+                        (new_att, now_str, row["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE email_otps SET attempts = ? WHERE id = ?",
+                        (new_att, row["id"]),
+                    )
+                err_msg = "Invalid or expired verification code."
+            else:
+                conn.execute("UPDATE email_otps SET used_at = ? WHERE id = ?", (now_str, row["id"]))
+                verified_user_id = row["user_id"]
+                if purpose == "signup":
+                    conn.execute(
+                        "UPDATE users SET email_verified = 1 WHERE lower(email) = ? AND anonymized_at IS NULL",
+                        (clean_email,),
+                    )
+                elif purpose == "login_staff" and row["user_id"] is not None:
+                    conn.execute(
+                        "UPDATE users SET last_otp_at = ?, email_verified = 1 WHERE id = ?",
+                        (now_str, int(row["user_id"])),
+                    )
+
+    if err_msg is not None:
+        raise ValueError(err_msg)
+
+    return {
+        "verified": True,
+        "email": clean_email,
+        "purpose": purpose,
+        "user_id": verified_user_id,
+    }
+
+
+def request_email_change(
+    actor: dict | None,
+    new_email: str,
+    *,
+    now: datetime | None = None,
+    smtp_sender=None,
+) -> dict:
+    """Send OTP to the requested new email AND notify the user's current email for security."""
+    if not isinstance(actor, dict) or "id" not in actor:
+        raise PermissionError("Authentication required.")
+
+    _, clean_new = _validate_contact_fields("", new_email)
+    if not clean_new:
+        raise ValueError("A valid new email address is required.")
+
+    with closing(get_connection()) as conn:
+        me = conn.execute("SELECT id, username, email, is_active FROM users WHERE id = ?", (int(actor["id"]),)).fetchone()
+        if me is None or not me["is_active"]:
+            raise PermissionError("Account is unavailable.")
+        if (me["email"] or "").lower() == clean_new:
+            raise ValueError("New email matches your current email address.")
+        dup = conn.execute(
+            "SELECT 1 FROM users WHERE lower(email) = lower(?) AND id != ? AND anonymized_at IS NULL",
+            (clean_new, int(actor["id"])),
+        ).fetchone()
+        if dup is not None:
+            raise ValueError("That email address is already registered to another account.")
+        old_email = (me["email"] or "").strip()
+
+    otp_res = send_email_otp(
+        clean_new,
+        "email_change",
+        user_id=int(actor["id"]),
+        now=now,
+        smtp_sender=smtp_sender,
+    )
+
+    if old_email and _EMAIL_RE.match(old_email):
+        smtp_mode = get_env_str("SMTP_MODE", "console").strip().lower() or "console"
+        notice_subj = "Security Notice: Email Change Requested - Citizen Grievance Portal"
+        notice_body = (
+            f"Hello {me['username']},\n\n"
+            f"A request was made to change your account email to {clean_new}.\n"
+            "If you did not request this change, please reset your password immediately."
+        )
+        try:
+            if smtp_sender is not None:
+                smtp_sender(old_email, notice_subj, notice_body)
+            elif smtp_mode != "console":
+                from notifications.service import _send_via_smtp
+
+                _send_via_smtp(old_email, notice_subj, notice_body)
+        except Exception:
+            pass
+
+    return otp_res
+
+
+def confirm_email_change(
+    actor: dict | None,
+    new_email: str,
+    code: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Verify the email-change OTP sent to `new_email`, update user email, audit-log & refresh sessions."""
+    if not isinstance(actor, dict) or "id" not in actor:
+        raise PermissionError("Authentication required.")
+
+    res = verify_email_otp(new_email, "email_change", code, now=now)
+    if res.get("user_id") is not None and int(res["user_id"]) != int(actor["id"]):
+        raise ValueError("Verification code does not match your account.")
+
+    clean_new = res["email"]
+    now_str = _fmt_dt(_utc_now(now))
+    with closing(get_connection()) as conn, conn:
+        dup = conn.execute(
+            "SELECT 1 FROM users WHERE lower(email) = lower(?) AND id != ? AND anonymized_at IS NULL",
+            (clean_new, int(actor["id"])),
+        ).fetchone()
+        if dup is not None:
+            raise ValueError("That email address is already registered to another account.")
+        old_row = conn.execute("SELECT email FROM users WHERE id = ?", (int(actor["id"]),)).fetchone()
+        conn.execute(
+            "UPDATE users SET email = ?, email_verified = 1 WHERE id = ?",
+            (clean_new, int(actor["id"])),
+        )
+        revoke_all_user_sessions_in_conn(conn, int(actor["id"]), now_str=now_str)
+        _write_audit_log(
+            conn,
+            actor,
+            "EMAIL_CHANGED",
+            "user",
+            target_id=str(actor["id"]),
+            old_value=old_row["email"] if old_row else "",
+            new_value=clean_new,
+            reason="Verified email change via OTP",
+        )
+        updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (int(actor["id"]),)).fetchone()
+        return _hydrate_user_in_conn(conn, updated)

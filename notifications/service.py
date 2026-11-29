@@ -28,6 +28,91 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _utc_today(now: datetime | None = None) -> str:
+    dt = now if now is not None else datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+class EmailQuotaExceededError(ValueError):
+    """Raised cleanly when daily transactional email capacity is reached."""
+
+
+def get_email_quota_status(now: datetime | None = None) -> dict[str, Any]:
+    """Return today's outbound email usage vs EMAIL_DAILY_LIMIT (default 250/day for Brevo)."""
+    daily_limit = max(1, get_env_int("EMAIL_DAILY_LIMIT", 250))
+    today_str = _utc_today(now)
+    with closing(_db.get_connection()) as conn:
+        sent_today = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM email_send_logs WHERE sent_date = ? AND status = 'sent'",
+                (today_str,),
+            ).fetchone()[0]
+        )
+    pct = round((sent_today / daily_limit) * 100.0, 1)
+    return {
+        "sent_today": sent_today,
+        "daily_limit": daily_limit,
+        "remaining": max(0, daily_limit - sent_today),
+        "percent_used": pct,
+        "non_essential_paused": (sent_today / daily_limit) >= 0.90,
+        "exhausted": sent_today >= daily_limit,
+        "date": today_str,
+    }
+
+
+def reserve_email_send_slot_in_conn(
+    conn,
+    recipient: str,
+    *,
+    purpose: str = "general",
+    is_essential: bool = False,
+    ip_address: str = "",
+    now: datetime | None = None,
+) -> bool:
+    """
+    Enforce daily quota (`EMAIL_DAILY_LIMIT`, default 250):
+      - >= 90%: pause non-essential emails (returns False, logs 'deferred_quota') while allowing essential OTP/reset/invites.
+      - >= 100%: raise EmailQuotaExceededError with friendly user-facing message.
+    """
+    daily_limit = max(1, get_env_int("EMAIL_DAILY_LIMIT", 250))
+    today_str = _utc_today(now)
+    now_str = (
+        (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
+        if now is not None
+        else _utc_now()
+    )
+    sent_today = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM email_send_logs WHERE sent_date = ? AND status = 'sent'",
+            (today_str,),
+        ).fetchone()[0]
+    )
+    if sent_today >= daily_limit:
+        raise EmailQuotaExceededError(
+            "Daily email delivery limit has been reached. Please try again later or contact your administrator."
+        )
+    if (sent_today / daily_limit) >= 0.90 and not is_essential:
+        conn.execute(
+            """
+            INSERT INTO email_send_logs (recipient, purpose, is_essential, ip_address, status, sent_date, created_at)
+            VALUES (?, ?, 0, ?, 'deferred_quota', ?, ?)
+            """,
+            (recipient.lower(), purpose, ip_address or "", today_str, now_str),
+        )
+        return False
+
+    conn.execute(
+        """
+        INSERT INTO email_send_logs (recipient, purpose, is_essential, ip_address, status, sent_date, created_at)
+        VALUES (?, ?, ?, ?, 'sent', ?, ?)
+        """,
+        (recipient.lower(), purpose, 1 if is_essential else 0, ip_address or "", today_str, now_str),
+    )
+    return True
+
+
 def is_valid_email(addr: str | None) -> bool:
     return bool(addr and _EMAIL_RE.match(str(addr).strip()))
 
@@ -40,7 +125,9 @@ def _send_via_smtp(to_email: str, subject: str, body: str) -> None:
     port = get_env_int("SMTP_PORT", 587)
     user = get_env_str("SMTP_USER", "")
     password = get_env_str("SMTP_PASSWORD", "")
-    sender = get_env_str("SMTP_FROM", "noreply@civic-portal.local")
+    from_addr = (get_env_str("MAIL_FROM_ADDRESS", "") or get_env_str("SMTP_FROM", "noreply@civic-portal.local")).strip()
+    from_name = get_env_str("MAIL_FROM_NAME", "").strip()
+    sender = f"{from_name} <{from_addr}>" if from_name else from_addr
     use_tls = get_env_bool("SMTP_USE_TLS", True)
 
     msg = EmailMessage()
@@ -115,6 +202,14 @@ def deliver_pending_emails(
                 continue
 
             body_txt = r["body"] or r["message"] or ""
+            try:
+                allowed_quota = reserve_email_send_slot_in_conn(
+                    conn, email_addr, purpose="notification", is_essential=False
+                )
+            except EmailQuotaExceededError:
+                break
+            if not allowed_quota:
+                continue
             try:
                 transport(email_addr, r["title"], body_txt)
                 conn.execute(

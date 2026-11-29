@@ -2149,6 +2149,12 @@ def render_notification_center(user: dict) -> None:
                 except (PermissionError, ValueError) as exc:
                     st.error(str(exc))
 
+            if user.get("phone"):
+                st.caption(
+                    f"Mobile: {user['phone']} — "
+                    + ("Verified" if user.get("mobile_verified") else "Not Verified (SMS verification not enabled)")
+                )
+
             if user.get("email"):
                 if user.get("email_verified"):
                     st.success(f"Verified Email: {user['email']}")
@@ -2159,6 +2165,36 @@ def render_notification_center(user: dict) -> None:
                             upd = verify_user_email(user, verified=True)
                             st.session_state.user = upd
                             st.session_state["notif_pref_flash"] = "Email verified successfully."
+                            st.rerun()
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
+
+            st.markdown("##### Change Email Address via OTP")
+            from core.auth import confirm_email_change, request_email_change
+
+            with st.form(key=f"np_email_chg_req_{user['id']}"):
+                new_chg_email = st.text_input("New Email Address", key=f"np_chg_email_inp_{user['id']}")
+                if st.form_submit_button("Send Email Change OTP"):
+                    try:
+                        res = request_email_change(user, new_chg_email.strip())
+                        st.session_state[f"np_chg_target_{user['id']}"] = new_chg_email.strip()
+                        hint = f" [Console OTP: {res['dev_otp']}]" if res.get("dev_otp") else ""
+                        st.info(f"Verification OTP sent to {res['email']} (security notice sent to old email).{hint}")
+                    except (PermissionError, ValueError) as exc:
+                        st.error(str(exc))
+            if st.session_state.get(f"np_chg_target_{user['id']}"):
+                with st.form(key=f"np_email_chg_conf_{user['id']}"):
+                    chg_code = st.text_input("Enter 6-Digit Email Change OTP", key=f"np_chg_code_{user['id']}")
+                    if st.form_submit_button("Confirm Email Change", type="primary"):
+                        try:
+                            upd = confirm_email_change(
+                                user,
+                                st.session_state[f"np_chg_target_{user['id']}"],
+                                chg_code.strip(),
+                            )
+                            st.session_state.user = upd
+                            st.session_state.pop(f"np_chg_target_{user['id']}", None)
+                            st.session_state["notif_pref_flash"] = f"Email changed and verified: {upd['email']}."
                             st.rerun()
                         except (PermissionError, ValueError) as exc:
                             st.error(str(exc))

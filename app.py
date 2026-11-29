@@ -16,7 +16,7 @@ import streamlit as st
 # evict stale cached submodules before importing new symbols.
 _PRE_DB = sys.modules.get("core.database")
 _PRE_AUTH = sys.modules.get("core.auth")
-if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p1") or (
+if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p2") or (
     _PRE_AUTH is not None and not hasattr(_PRE_AUTH, "confirm_password_reset")
 ):
     for _mod_name in list(sys.modules):
@@ -115,26 +115,80 @@ def render_auth_page() -> None:
         ])
 
         with tab_login:
-            with st.form("login_form"):
-                username = st.text_input("Username", key="login_username")
-                password = st.text_input("Password", type="password", key="login_password")
-                submitted = st.form_submit_button("Login", type="primary")
+            pending_otp = st.session_state.get("pending_staff_otp")
+            if pending_otp:
+                st.info(
+                    f"Two-step Email OTP required for {pending_otp['role'].replace('_', ' ').upper()} "
+                    f"({pending_otp['email']})."
+                )
+                with st.form("staff_login_otp_form"):
+                    otp_code = st.text_input("Enter 6-Digit Email OTP", max_chars=8, key="staff_otp_code")
+                    c_ok, c_cancel = st.columns(2)
+                    with c_ok:
+                        ok_otp = st.form_submit_button("Verify & Complete Login", type="primary")
+                    with c_cancel:
+                        cancel_otp = st.form_submit_button("Cancel")
+                if cancel_otp:
+                    st.session_state.pop("pending_staff_otp", None)
+                    st.rerun()
+                if ok_otp:
+                    from core.auth import create_persistent_session, verify_email_otp
 
-            if submitted:
-                if not username or not password:
-                    st.error("Please enter both username and password.")
-                else:
-                    user = login(username.strip(), password)
-                    if user:
-                        st.session_state.user = user
-                        st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime(
-                            "%Y-%m-%d %H:%M:%S"
-                        )
+                    try:
+                        verify_email_otp(pending_otp["email"], "login_staff", otp_code.strip())
+                        authed_user = pending_otp["user"]
+                        authed_user["email_verified"] = True
+                        st.session_state.pop("pending_staff_otp", None)
+                        st.session_state.user = authed_user
+                        st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                        tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
+                        st.session_state["session_token"] = tok
+                        st.query_params["_sid"] = tok
                         st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+            else:
+                with st.form("login_form"):
+                    username = st.text_input("Email or Username", key="login_username")
+                    password = st.text_input("Password", type="password", key="login_password")
+                    submitted = st.form_submit_button("Login", type="primary")
+
+                if submitted:
+                    if not username or not password:
+                        st.error("Please enter both email/username and password.")
                     else:
-                        st.error(
-                            "Invalid credentials, account is deactivated, or login is temporarily locked."
-                        )
+                        user = login(username.strip(), password)
+                        if user:
+                            from core.auth import create_persistent_session, requires_login_otp, send_email_otp
+
+                            dev_id = st.session_state.setdefault("_client_device_id", "web-browser")
+                            if user.get("email") and requires_login_otp(user, device_id=dev_id):
+                                try:
+                                    otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
+                                    st.session_state["pending_staff_otp"] = {
+                                        "user": user,
+                                        "email": user["email"],
+                                        "role": user["role"],
+                                        "device_id": dev_id,
+                                    }
+                                    if otp_info.get("dev_otp"):
+                                        st.session_state["staff_dev_otp_hint"] = otp_info["dev_otp"]
+                                    st.rerun()
+                                except ValueError as exc:
+                                    st.error(str(exc))
+                            else:
+                                st.session_state.user = user
+                                st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime(
+                                    "%Y-%m-%d %H:%M:%S"
+                                )
+                                tok = create_persistent_session(user["id"], device_id=dev_id)
+                                st.session_state["session_token"] = tok
+                                st.query_params["_sid"] = tok
+                                st.rerun()
+                        else:
+                            st.error(
+                                "Invalid credentials, account is deactivated, or login is temporarily locked."
+                            )
 
             with st.expander("Forgot Password? (One-Time Email Reset Code)"):
                 with st.form("req_reset_form"):
@@ -173,6 +227,8 @@ def render_auth_page() -> None:
             with st.form(f"signup_form_{signup_gen}", clear_on_submit=False):
                 new_username = st.text_input("Username (min 3 chars)", key=f"signup_username_{signup_gen}")
                 new_fullname = st.text_input("Full Name", key=f"signup_fullname_{signup_gen}")
+                new_email = st.text_input("Email Address (required)", key=f"signup_email_{signup_gen}")
+                new_phone = st.text_input("Mobile Number (optional, 10-digit Indian mobile)", key=f"signup_phone_{signup_gen}")
                 new_password = st.text_input("Password (min 8 chars)", type="password", key=f"signup_password_{signup_gen}")
                 new_password2 = st.text_input("Confirm Password", type="password", key=f"signup_password2_{signup_gen}")
                 cap_input = None
@@ -189,19 +245,43 @@ def render_auth_page() -> None:
                     st.error("Passwords do not match.")
                 else:
                     try:
+                        from core.auth import send_email_otp
+
                         user = register(
                             new_username.strip(),
                             new_fullname.strip(),
                             new_password,
+                            phone=new_phone.strip(),
+                            email=new_email.strip(),
+                            require_email=True,
                         )
+                        otp_res = send_email_otp(user["email"], "signup", user_id=user["id"])
+                        st.session_state["pending_signup_verify_email"] = user["email"]
+                        warn_txt = " (Note: mobile matches another citizen account.)" if user.get("warning_duplicate_mobile") else ""
                         st.session_state["signup_flash"] = (
-                            f"Account created for {user['full_name']}. "
-                            "Switch to the Login tab to sign in."
+                            f"Account created for {user['full_name']}. Enter the 6-digit verification OTP sent to "
+                            f"{user['email']} below.{warn_txt}"
                         )
+                        if otp_res.get("dev_otp"):
+                            st.session_state["signup_flash"] += f" [Console OTP: {otp_res['dev_otp']}]"
                         st.session_state["signup_gen"] = signup_gen + 1
                         st.rerun()
                     except ValueError as exc:
                         st.error(str(exc))
+
+            pending_email = st.session_state.get("pending_signup_verify_email")
+            if pending_email:
+                with st.form("verify_signup_otp_form"):
+                    v_code = st.text_input(f"Verify Email OTP for {pending_email}", max_chars=8, key="signup_otp_verify_code")
+                    if st.form_submit_button("Verify Email", type="primary"):
+                        from core.auth import verify_email_otp
+
+                        try:
+                            verify_email_otp(pending_email, "signup", v_code.strip())
+                            st.session_state.pop("pending_signup_verify_email", None)
+                            st.success("Email verified! Switch to Login to sign in.")
+                        except ValueError as exc:
+                            st.error(str(exc))
 
         with tab_track:
             st.markdown("#### Public Ticket Status Lookup (No Login Required)")
@@ -341,6 +421,10 @@ def render_topbar(user: dict) -> None:
         )
     with col2:
         if st.button("Logout", key="logout_btn", width="stretch"):
+            from core.auth import revoke_session_token
+
+            revoke_session_token(st.session_state.get("session_token") or st.query_params.get("_sid"))
+            st.query_params.pop("_sid", None)
             _clear_app_session()
             st.rerun()
 
@@ -408,6 +492,19 @@ def main() -> None:
         return
 
     user = st.session_state.get("user")
+    if user is None:
+        sid_qp = str(st.query_params.get("_sid", "") or "").strip()
+        if sid_qp:
+            from core.auth import restore_session_from_token
+
+            restored = restore_session_from_token(sid_qp)
+            if restored is not None:
+                st.session_state.user = restored
+                st.session_state["session_token"] = sid_qp
+                st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                user = restored
+            else:
+                st.query_params.pop("_sid", None)
 
     if user is not None:
         last_act = st.session_state.get("last_activity_utc")

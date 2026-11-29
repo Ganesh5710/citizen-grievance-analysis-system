@@ -16,7 +16,7 @@ from core.logging_setup import get_logger
 from core.security import generate_temp_password, hash_password
 
 _logger = get_logger("database")
-_CGS_SCHEMA_REV = "2026-11-29-p1"
+_CGS_SCHEMA_REV = "2026-11-29-p2"
 
 # ---------------------------------------------------------------------------
 # Path & DATABASE_URL abstraction
@@ -294,6 +294,7 @@ CREATE TABLE IF NOT EXISTS users (
     employee_id           TEXT DEFAULT '',
     needs_jurisdiction    INTEGER NOT NULL DEFAULT 0,
     mobile_verified       INTEGER NOT NULL DEFAULT 0,
+    last_otp_at           TEXT,
     created_at            TEXT DEFAULT (datetime('now'))
 );
 
@@ -649,6 +650,44 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     reason      TEXT DEFAULT '',
     created_at  TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS email_otps (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER REFERENCES users(id),
+    email        TEXT NOT NULL,
+    purpose      TEXT NOT NULL CHECK(purpose IN ('signup','login_staff','password_reset','email_change')),
+    otp_hash     TEXT NOT NULL,
+    otp_salt     TEXT NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    expires_at   TEXT NOT NULL,
+    used_at      TEXT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    token_hash   TEXT NOT NULL,
+    token_salt   TEXT NOT NULL,
+    device_id    TEXT DEFAULT '',
+    ip_address   TEXT DEFAULT '',
+    expires_at   TEXT NOT NULL,
+    revoked_at   TEXT,
+    last_seen_at TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS email_send_logs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipient    TEXT NOT NULL,
+    purpose      TEXT NOT NULL DEFAULT 'general',
+    is_essential INTEGER NOT NULL DEFAULT 0,
+    ip_address   TEXT DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'sent',
+    sent_date    TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 _DEFAULT_DEPARTMENTS = [
@@ -786,6 +825,7 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
         ("employee_id",           "TEXT DEFAULT ''"),
         ("needs_jurisdiction",    "INTEGER NOT NULL DEFAULT 0"),
         ("mobile_verified",       "INTEGER NOT NULL DEFAULT 0"),
+        ("last_otp_at",           "TEXT"),
     ]
     for col_name, col_def in add_cols:
         if col_name not in cols:
@@ -829,6 +869,7 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
                 employee_id           TEXT DEFAULT '',
                 needs_jurisdiction    INTEGER NOT NULL DEFAULT 0,
                 mobile_verified       INTEGER NOT NULL DEFAULT 0,
+                last_otp_at           TEXT,
                 created_at            TEXT DEFAULT (datetime('now'))
             )
         """)
@@ -1412,6 +1453,12 @@ def init_db() -> None:
                     ON village_coverage(mandal_id, district_id);
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_action_time
                     ON audit_logs(action, created_at);
+                CREATE INDEX IF NOT EXISTS idx_email_otps_lookup
+                    ON email_otps(email, purpose, created_at);
+                CREATE INDEX IF NOT EXISTS idx_sessions_user
+                    ON sessions(user_id, revoked_at, expires_at);
+                CREATE INDEX IF NOT EXISTS idx_email_send_logs_date
+                    ON email_send_logs(sent_date, status, is_essential);
                 """
             )
             _migrate_to_5_tier_roles(conn)
