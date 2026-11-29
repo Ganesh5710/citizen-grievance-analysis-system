@@ -15,8 +15,32 @@ from core.config import get_env_str
 from core.logging_setup import get_logger
 from core.security import generate_temp_password, hash_password
 
+try:
+    from sqlalchemy.exc import IntegrityError as _SAIntegrityError
+except ImportError:  # pragma: no cover - sqlite-only environment
+    _SAIntegrityError = None
+
+INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
+    (sqlite3.IntegrityError, _SAIntegrityError) if _SAIntegrityError is not None else (sqlite3.IntegrityError,)
+)
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when the configured database backend cannot be reached."""
+
+
 _logger = get_logger("database")
-_CGS_SCHEMA_REV = "2026-11-29-p4"
+_CGS_SCHEMA_REV = "2026-11-29-p8"
+_PG_ENGINES: dict[str, Any] = {}
+_SERIAL_ID_TABLES: frozenset[str] = frozenset({
+    "departments", "wards", "countries", "states", "districts", "mandals",
+    "towns_villages", "areas", "pincodes", "location_load_logs",
+    "sla_policies", "users", "complaints", "complaint_updates", "complaint_notes",
+    "complaint_images", "complaint_appeals", "notifications", "audit_logs",
+    "email_otps", "sessions", "email_send_logs", "incident_groups",
+    "jurisdiction_units", "user_jurisdictions", "village_coverage",
+    "review_queue", "duration_logs", "priority_feedback", "spam_logs",
+})
 
 # ---------------------------------------------------------------------------
 # Path & DATABASE_URL abstraction
@@ -105,42 +129,169 @@ DB_PATH: Path = get_db_path()
 # ---------------------------------------------------------------------------
 
 
-class _PgCursorProxy:
-    """Minimal DB-API cursor shim around SQLAlchemy Result for unified callers."""
+class _DualRow(dict):
+    """Row mapping supporting both string key lookup (`row['col']`) and tuple index (`row[0]`), like sqlite3.Row."""
 
-    def __init__(self, result: Any):
+    def __init__(self, mapping):
+        super().__init__(mapping)
+        self._seq = tuple(mapping.values())
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._seq[key]
+        return super().__getitem__(key)
+
+
+def _get_postgres_engine(url: str):
+    """Return a cached pooled SQLAlchemy Engine for a PostgreSQL URL."""
+    engine = _PG_ENGINES.get(url)
+    if engine is not None:
+        return engine
+    try:
+        from sqlalchemy import create_engine  # noqa: WPS433
+    except ImportError as exc:
+        raise DatabaseUnavailableError(
+            "SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL."
+        ) from exc
+    engine = create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=int(os.environ.get("DB_POOL_SIZE", "5")),
+        max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+        future=True,
+    )
+    _PG_ENGINES[url] = engine
+    return engine
+
+
+def translate_dml_for_postgres(sql: str) -> str:
+    """Translate SQLite DML (`INSERT OR IGNORE INTO ...`) to PostgreSQL (`ON CONFLICT DO NOTHING`)."""
+    stripped = sql.lstrip()
+    if re.match(r"^INSERT\s+OR\s+IGNORE\s+INTO\b", stripped, flags=re.IGNORECASE):
+        body = re.sub(
+            r"^INSERT\s+OR\s+IGNORE\s+INTO\b",
+            "INSERT INTO",
+            stripped,
+            count=1,
+            flags=re.IGNORECASE,
+        ).rstrip().rstrip(";")
+        if "ON CONFLICT" not in body.upper():
+            body = f"{body} ON CONFLICT DO NOTHING"
+        return body
+    return sql
+
+
+class _PgResultProxy:
+    """sqlite3-compatible cursor wrapper for PostgreSQL SQLAlchemy results."""
+
+    def __init__(self, result, *, rows_override: list[_DualRow] | None = None, lastrowid: int | None = None):
         self._result = result
-        self.lastrowid = getattr(result, "lastrowid", None)
-        self.rowcount = result.rowcount
+        self._rows_override = rows_override
+        self._idx = 0
+        self.lastrowid = lastrowid if lastrowid is not None else getattr(result, "lastrowid", None)
 
     def fetchone(self):
+        if self._rows_override is not None:
+            if self._idx >= len(self._rows_override):
+                return None
+            row = self._rows_override[self._idx]
+            self._idx += 1
+            return row
         r = self._result.mappings().first()
-        return dict(r) if r is not None else None
+        return _DualRow(r) if r is not None else None
 
     def fetchall(self):
-        return [dict(r) for r in self._result.mappings().all()]
+        if self._rows_override is not None:
+            return list(self._rows_override[self._idx:])
+        return [_DualRow(r) for r in self._result.mappings().all()]
 
 
 class PostgresConnectionAdapter:
     """
-    Unified DB connection adapter wrapping SQLAlchemy Core when DATABASE_URL
-    points to PostgreSQL. Translates '?' positional placeholders cleanly.
+    Unified DB connection adapter wrapping pooled SQLAlchemy Core when DATABASE_URL
+    points to PostgreSQL. Translates '?' placeholders, SQLite DDL/PRAGMA, and `INSERT OR IGNORE`.
     """
 
     def __init__(self, url: str):
         try:
-            from sqlalchemy import create_engine, text  # noqa: WPS433
+            from sqlalchemy import text  # noqa: WPS433
         except ImportError as exc:
-            raise RuntimeError("SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL.") from exc
+            raise DatabaseUnavailableError(
+                "SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL."
+            ) from exc
         self._text = text
-        self._engine = create_engine(url, pool_pre_ping=True, future=True)
-        self._conn = self._engine.connect()
+        try:
+            self._engine = _get_postgres_engine(url)
+            self._conn = self._engine.connect()
+        except DatabaseUnavailableError:
+            raise
+        except Exception as exc:
+            raise DatabaseUnavailableError(
+                "Database is temporarily unavailable. Please verify PostgreSQL connectivity and retry."
+            ) from exc
 
     def execute(self, sql: str, params: tuple | list = ()):
-        if sql.strip().upper().startswith("PRAGMA"):
-            return _PgCursorProxy(self._conn.execute(self._text("SELECT 1")))
-        pg_sql, bound = translate_sql_placeholders(sql, params)
-        return _PgCursorProxy(self._conn.execute(self._text(pg_sql), bound))
+        clean_sql = (sql or "").strip()
+        upper_sql = clean_sql.upper()
+
+        if upper_sql.startswith("PRAGMA"):
+            m_ti = re.match(r"^PRAGMA\s+table_info\(([^)]+)\)", clean_sql, flags=re.IGNORECASE)
+            if m_ti:
+                tbl = m_ti.group(1).strip().strip("'\"")
+                res = self._conn.execute(
+                    self._text(
+                        "SELECT column_name AS name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :tbl ORDER BY ordinal_position"
+                    ),
+                    {"tbl": tbl.lower()},
+                )
+                return _PgResultProxy(res)
+            return _PgResultProxy(None, rows_override=[])
+
+        if "SQLITE_MASTER" in upper_sql:
+            if "SELECT SQL" in upper_sql:
+                return _PgResultProxy(None, rows_override=[])
+            tbl_name = params[0] if params else ""
+            if not tbl_name:
+                m_nm = re.search(r"name\s*=\s*'([^']+)'", clean_sql, flags=re.IGNORECASE)
+                tbl_name = m_nm.group(1) if m_nm else ""
+            res = self._conn.execute(
+                self._text(
+                    "SELECT 1 AS exists_flag FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_name = :tbl"
+                ),
+                {"tbl": str(tbl_name).lower()},
+            )
+            return _PgResultProxy(res)
+
+        if upper_sql.startswith(("CREATE TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX", "ALTER TABLE")):
+            ddl = translate_sqlite_ddl_for_postgres(clean_sql)
+            return _PgResultProxy(self._conn.execute(self._text(ddl)))
+
+        translated = translate_dml_for_postgres(clean_sql)
+        pg_sql, bound = translate_sql_placeholders(translated, params)
+        pg_upper = pg_sql.strip().upper()
+        m_ins = re.match(r"^INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", pg_sql.strip(), flags=re.IGNORECASE)
+        if (
+            m_ins
+            and m_ins.group(1).lower() in _SERIAL_ID_TABLES
+            and "RETURNING" not in pg_upper
+            and "ON CONFLICT" not in pg_upper
+        ):
+            pg_with_ret = pg_sql.rstrip().rstrip(";") + " RETURNING id"
+            res = self._conn.execute(self._text(pg_with_ret), bound)
+            first = res.mappings().first()
+            last_id = int(first["id"]) if first and "id" in first and first["id"] is not None else None
+            return _PgResultProxy(res, rows_override=[], lastrowid=last_id)
+
+        return _PgResultProxy(self._conn.execute(self._text(pg_sql), bound))
+
+    def executescript(self, sql_script: str) -> None:
+        ddl = translate_sqlite_ddl_for_postgres(sql_script or "")
+        for stmt in ddl.split(";"):
+            s = stmt.strip()
+            if s:
+                self._conn.execute(self._text(s))
 
     def commit(self) -> None:
         self._conn.commit()
@@ -149,8 +300,8 @@ class PostgresConnectionAdapter:
         self._conn.rollback()
 
     def close(self) -> None:
+        # Return connection to pooled engine without disposing pool
         self._conn.close()
-        self._engine.dispose()
 
     def __enter__(self):
         return self
@@ -858,7 +1009,7 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
         )
 
     ddl = _table_sql(conn, "users")
-    if "'state_head'" not in ddl:
+    if ddl and "'state_head'" not in ddl:
         all_cols = sorted(_table_columns(conn, "users"))
         conn.execute("""
             CREATE TABLE users_new (
@@ -904,10 +1055,13 @@ def _migrate_complaint_updates(conn: sqlite3.Connection) -> None:
     if not cols:
         return
     ddl = _table_sql(conn, "complaint_updates")
-    needs_rebuild = (
-        "employee_id  INTEGER NOT NULL" in ddl
-        or "employee_id INTEGER NOT NULL" in ddl
-        or "actor_label" not in cols
+    needs_rebuild = bool(
+        ddl
+        and (
+            "employee_id  INTEGER NOT NULL" in ddl
+            or "employee_id INTEGER NOT NULL" in ddl
+            or "actor_label" not in cols
+        )
     )
     if not needs_rebuild:
         if "field_name" not in cols:
@@ -994,15 +1148,18 @@ def _migrate_complaints(conn: sqlite3.Connection) -> None:
         "department_id", "ward_id", "latitude", "longitude", "assigned_to", "assigned_at",
         "due_at", "escalation_level", "resolved_at", "reopen_count", "is_deleted",
     }
-    needs_rebuild = (
-        not required_cols.issubset(cols)
-        or "'Reopened'" not in ddl
-        or "'Closed'" not in ddl
-        or "'Awaiting Assignment'" not in ddl
-        or "'Submitted'" not in ddl
-        or "'Withdrawn'" not in ddl
-        or "'Paused'" not in ddl
-        or "(0, 1, 2, 3)" not in ddl
+    needs_rebuild = bool(
+        ddl
+        and (
+            not required_cols.issubset(cols)
+            or "'Reopened'" not in ddl
+            or "'Closed'" not in ddl
+            or "'Awaiting Assignment'" not in ddl
+            or "'Submitted'" not in ddl
+            or "'Withdrawn'" not in ddl
+            or "'Paused'" not in ddl
+            or "(0, 1, 2, 3)" not in ddl
+        )
     )
     if not needs_rebuild:
         return

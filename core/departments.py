@@ -3,7 +3,6 @@ Department management: citizen active-department lookup and super_admin CRUD.
 """
 
 from contextlib import closing
-import sqlite3
 
 import core.database as _db
 from core.permissions import require
@@ -66,7 +65,7 @@ def create_department(actor: dict | None, name: str, description: str = "") -> d
             row = conn.execute(
                 "SELECT * FROM departments WHERE id = ?", (dept_id,)
             ).fetchone()
-    except sqlite3.IntegrityError:
+    except _db.INTEGRITY_ERRORS:
         raise ValueError(f"Department '{clean_name}' already exists.")
 
     return _row_to_department(row)
@@ -108,7 +107,7 @@ def rename_department(
             updated = conn.execute(
                 "SELECT * FROM departments WHERE id = ?", (department_id,)
             ).fetchone()
-    except sqlite3.IntegrityError:
+    except _db.INTEGRITY_ERRORS:
         raise ValueError(f"Department '{clean_name}' already exists.")
 
     return _row_to_department(updated)

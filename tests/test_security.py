@@ -16,6 +16,7 @@ Comprehensive Phase 7 security regression suite verifying all 10 threat scenario
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import html
 import os
@@ -34,6 +35,7 @@ import core.ml_service as ml_svc
 import core.privacy as privacy_mod
 import core.public_status as pub_mod
 import core.reports as rep_mod
+import notifications.service as notif_mod
 
 _SAVED_ENV: dict[str, str | None] = {}
 _TMP_DIR = ""
@@ -287,6 +289,72 @@ class TestSecurityAndPlatform(unittest.TestCase):
         h = health_mod.get_health_status()
         self.assertEqual(h["status"], "ok")
         self.assertEqual(h["checks"]["database"]["status"], "ok")
+
+    def test_11_phase8_hierarchy_abuse_quota_and_pg_dml_translation(self):
+        # 1. Tier-skipping & upward role creation abuse blocked
+        with self.assertRaises(PermissionError):
+            auth_mod.create_user_account(self.adm1, "fake_sa", "Fake SA", "Pass@2026!", "super_admin")
+        with self.assertRaises(PermissionError):
+            auth_mod.create_user_account(self.sa, "fake_sh", "Fake SH", "Pass@2026!", "state_head")
+
+        # 2. State Head is strictly read-only on complaint workflow mutations
+        sh = auth_mod.redeem_invite_token(
+            auth_mod.create_setup_invite("sh_sec@ap.gov.in", "SH Sec", role="state_head")["token"],
+            "StrongSHSec!2026",
+        )
+        with self.assertRaises(PermissionError):
+            comp_mod.assign_task(sh, self.c_d1["id"], self.emp1["id"])
+        with self.assertRaises(PermissionError):
+            comp_mod.update_task_status(sh, self.c_d1["id"], "In Progress", "SH cannot mutate complaints")
+        with self.assertRaises(PermissionError):
+            comp_mod.delete_complaint(sh, self.c_d1["id"], "SH cannot delete complaints")
+
+        # 3. Email quota enforcement: non-essential paused at >=90%, hard cap at 100%
+        old_lim = os.environ.get("EMAIL_DAILY_LIMIT")
+        os.environ["EMAIL_DAILY_LIMIT"] = "10"
+        try:
+            with closing(db_mod.get_connection()) as conn, conn:
+                for i in range(9):
+                    self.assertTrue(
+                        notif_mod.reserve_email_send_slot_in_conn(
+                            conn, f"u{i}@example.com", purpose="status_update", is_essential=False
+                        )
+                    )
+                # At 9/10 (90%), non-essential is paused (returns False), while essential OTP still passes
+                self.assertFalse(
+                    notif_mod.reserve_email_send_slot_in_conn(
+                        conn, "u9@example.com", purpose="status_update", is_essential=False
+                    )
+                )
+                self.assertTrue(
+                    notif_mod.reserve_email_send_slot_in_conn(
+                        conn, "otp@example.com", purpose="otp", is_essential=True
+                    )
+                )
+                # At 10/10 (100%), even essential raises EmailQuotaExceededError
+                with self.assertRaises(notif_mod.EmailQuotaExceededError):
+                    notif_mod.reserve_email_send_slot_in_conn(
+                        conn, "otp2@example.com", purpose="otp", is_essential=True
+                    )
+        finally:
+            if old_lim is None:
+                os.environ.pop("EMAIL_DAILY_LIMIT", None)
+            else:
+                os.environ["EMAIL_DAILY_LIMIT"] = old_lim
+
+        # 4. PostgreSQL DML translation + _DualRow parity + escalation CLI smoke
+        pg_ins = db_mod.translate_dml_for_postgres(
+            "INSERT OR IGNORE INTO admin_jurisdictions (user_id, district_id, department_id) VALUES (?, ?, NULL)"
+        )
+        self.assertTrue(pg_ins.startswith("INSERT INTO admin_jurisdictions"))
+        self.assertIn("ON CONFLICT DO NOTHING", pg_ins)
+        dr = db_mod._DualRow({"id": 42, "name": "Guntur"})
+        self.assertEqual(dr[0], 42)
+        self.assertEqual(dr["name"], "Guntur")
+
+        from scripts.run_escalations import main as run_esc_main
+
+        self.assertEqual(run_esc_main(), 0)
 
 
 if __name__ == "__main__":

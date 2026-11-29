@@ -32,7 +32,44 @@ jobs:
 
       - name: Run full unit and security test suite
         env:
-          CGS_SEED_PASSWORD: CiSeedPassword@2026
           CGS_DAILY_SUBMISSION_LIMIT: "50"
           CGS_SUBMISSION_COOLDOWN_SECONDS: "0"
         run: python -m unittest discover -s tests -v
+
+  postgres-parity-smoke:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cgs_user
+          POSTGRES_PASSWORD: cgs_ci_password
+          POSTGRES_DB: cgs_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Initialize PostgreSQL schema and verify health & escalation job
+        env:
+          DATABASE_URL: postgresql+psycopg://cgs_user:cgs_ci_password@localhost:5432/cgs_db
+        run: |
+          python -c "import core.database as d; d.init_db(); from core.health import get_health_status; h = get_health_status(); print(h); assert h['status'] == 'ok' and h['checks']['database']['backend'] == 'postgres'"
+          python scripts/run_escalations.py

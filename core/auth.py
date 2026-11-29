@@ -10,7 +10,7 @@ import re
 import sqlite3
 
 from core.config import get_env_int, get_env_str
-from core.database import get_connection
+from core.database import INTEGRITY_ERRORS, get_connection
 from core.logging_setup import get_logger
 from core.permissions import ALLOWED_CHILD_ROLE, ROLE_RANK, VALID_ROLES, require
 from core.security import (
@@ -19,6 +19,7 @@ from core.security import (
     sanitize_text,
     verify_password,
 )
+from notifications.service import _send_via_smtp, reserve_email_send_slot_in_conn
 
 _logger = get_logger("auth")
 
@@ -456,7 +457,7 @@ def register(
             )
             user_id = cursor.lastrowid
             row = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_id,)).fetchone()
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         raise ValueError(f"Username '{clean_username}' is already taken.")
 
     user_dict = _row_to_user(row)
@@ -833,7 +834,7 @@ def create_user_account(
             )
             row = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_id,)).fetchone()
             return _hydrate_user_in_conn(conn, row)
-    except sqlite3.IntegrityError:
+    except INTEGRITY_ERRORS:
         raise ValueError(f"Username '{clean_username}' is already taken.")
 
 
@@ -1645,7 +1646,6 @@ def request_password_reset(
 
     if user_row is not None and code:
         try:
-            from notifications.service import _send_via_smtp
             sender = smtp_sender or _send_via_smtp
             sender(
                 user_row["email"],
@@ -1770,8 +1770,6 @@ def _deliver_setup_link(
         smtp_sender(email, subject, body)
         return "smtp"
     if smtp_mode != "console":
-        from notifications.service import _send_via_smtp
-
         _send_via_smtp(email, subject, body)
         return "smtp"
     return "console"
@@ -2474,7 +2472,6 @@ def send_email_otp(
       - NEVER logs OTPs in live SMTP mode
     """
     import secrets
-    from notifications.service import reserve_email_send_slot_in_conn
 
     valid_purposes = ("signup", "login_staff", "password_reset", "email_change")
     if purpose not in valid_purposes:
@@ -2562,8 +2559,6 @@ def send_email_otp(
         smtp_sender(clean_email, subject, body)
         delivery_mode = "smtp"
     elif smtp_mode != "console":
-        from notifications.service import _send_via_smtp
-
         _send_via_smtp(clean_email, subject, body)
         delivery_mode = "smtp"
     else:
@@ -2708,8 +2703,6 @@ def request_email_change(
             if smtp_sender is not None:
                 smtp_sender(old_email, notice_subj, notice_body)
             elif smtp_mode != "console":
-                from notifications.service import _send_via_smtp
-
                 _send_via_smtp(old_email, notice_subj, notice_body)
         except Exception:
             pass
