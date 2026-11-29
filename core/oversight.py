@@ -129,18 +129,30 @@ def get_super_admin_notifications(
     limit: int = 50,
 ) -> list[dict]:
     require(actor, "view_admin_oversight")
-    where = ["target_role = 'super_admin'"]
+    role = actor.get("role")
+    if role == "state_head":
+        where = ["(n.target_role IN ('state_head', 'super_admin') OR n.user_id = ?)"]
+        params: list[Any] = [int(actor["id"])]
+    else:
+        where = ["(n.target_role = 'super_admin' OR n.user_id = ?)"]
+        params = [int(actor["id"])]
+        if actor.get("district_id") is not None:
+            where.append("(c.district_id IS NULL OR c.district_id = ?)")
+            params.append(int(actor["district_id"]))
     if unread_only:
-        where.append("is_read = 0")
+        where.append("n.is_read = 0")
+    params.append(int(limit))
     with closing(_db.get_connection()) as conn:
         rows = conn.execute(
             f"""
-            SELECT * FROM notifications
+            SELECT n.*
+            FROM notifications n
+            LEFT JOIN complaints c ON c.id = n.complaint_id
             WHERE {' AND '.join(where)}
-            ORDER BY is_read ASC, created_at DESC, id DESC
+            ORDER BY n.is_read ASC, n.created_at DESC, n.id DESC
             LIMIT ?
             """,
-            (int(limit),),
+            params,
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -173,9 +185,15 @@ def get_admin_oversight_metrics(actor: dict | None, now: datetime | None = None)
     now_dt = _utc_now(now)
 
     with closing(_db.get_connection()) as conn:
-        admins = conn.execute(
-            "SELECT id, username, full_name, district_id, is_active FROM users WHERE role = 'admin' ORDER BY id"
-        ).fetchall()
+        if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+            admins = conn.execute(
+                "SELECT id, username, full_name, district_id, is_active FROM users WHERE role = 'admin' AND district_id = ? ORDER BY id",
+                (int(actor["district_id"]),),
+            ).fetchall()
+        else:
+            admins = conn.execute(
+                "SELECT id, username, full_name, district_id, is_active FROM users WHERE role = 'admin' ORDER BY id"
+            ).fetchall()
         j_rows = conn.execute(
             """
             SELECT aj.user_id, aj.district_id, d.name AS district_name, aj.department_id
@@ -281,6 +299,9 @@ def get_audit_logs_filtered(
     require(actor, "view_admin_oversight")
     where = ["1=1"]
     params: list[Any] = []
+    if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+        where.append("c.district_id = ?")
+        params.append(int(actor["district_id"]))
     if admin_user_id is not None:
         where.append("cu.employee_id = ?")
         params.append(int(admin_user_id))

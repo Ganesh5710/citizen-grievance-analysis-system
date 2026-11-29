@@ -104,39 +104,47 @@ citizen_grievance_project/
 
 ## Roles & Permissions
 
-| Permission | user | employee | admin | super_admin | Scope / Rules |
-|---|---|---|---|---|---|
-| `submit_complaint` | Yes | No | No | No | Citizen picks active department + valid district/location; enters `Awaiting Assignment` with suggested officer |
-| `view_own` | Yes | - | - | - | Citizens see only their own complaints |
-| `add_images` | Yes | No | No | No | Own open complaint only (not Resolved/Closed); max 3 photos |
-| `submit_feedback` | Yes | No | No | No | Own Resolved complaint only, within 7 days, once per cycle |
-| `view_all` | No | Yes | Yes | Yes | Employee sees own department only; Admin/Super Admin see all |
-| `assign_task` / `assign_complaint` | No | No | Yes | Yes | Assign/reassign with due date & instructions to matching dept + jurisdiction employee |
-| `transfer_complaint` | No | No | Yes | Yes | Transfer complaint between departments (mandatory reason, resets SLA/assignment) & review post-assignment withdrawals |
-| `add_internal_note` | No | Yes | Yes | Yes | Confidential staff-only notes hidden from citizens |
-| `merge_complaints` | No | No | Yes | Yes | Merge/unmerge duplicate complaints into incident clusters within own jurisdiction (reason required, audit logged) |
-| `accept_task` | No | Yes | No | No | Employee explicitly accepts an assigned task and logs acceptance |
-| `update_task_status` / `update_status_remark` | No | Yes | Yes | Yes | Employee only on tasks assigned to them; Admin status override requires mandatory reason |
-| `claim_complaint` | No | Yes | No | No | Disabled by default; works only when Admin enables `allow_self_claim` for that district & employee matches dept + district |
-| `edit_complaint_fields` | No | No | Yes | Yes | Change department and priority (recalculates SLA); employees blocked (`PermissionError`) |
-| `remove_image` | No | No | Yes | Yes | Soft delete with confirmation + audit row |
-| `delete_complaint` | No | No | No | Yes | Soft delete with confirmation + audit row |
-| `manage_users` | No | No | No | Yes | Create any role, deactivate/reactivate, change role, reset password |
-| `manage_admins` | No | No | No | Yes | Create Admins, set/update district & department jurisdiction, hand off districts |
-| `view_admin_oversight` | No | No | No | Yes | View Admin KPIs, >4h unassigned escalations, and filtered Admin audit logs |
-| `manage_locations` | No | No | No | Yes | Inspect location stats and reload official India Post CSV mappings |
-| `manage_departments` | No | No | No | Yes | Add, rename, deactivate, reactivate (never hard-deleted) |
-| `manage_sla` | No | No | No | Yes | Configure target resolution hours per department & priority |
-| `manage_priority_rules` | No | No | No | Yes | Edit `config/priority_rules.yaml` thresholds & aging (audit-logged) |
-| `manage_ml` | No | No | No | Yes | Train candidate models (never auto-activated) and manually promote |
-| `view_review_queue` | No | No | Yes | Yes | Inspect ML low-confidence, mismatch, and low-duration-confidence items |
-| `resolve_review_item` | No | No | Yes | Yes | Accept ML/citizen department and record priority feedback |
-| `export_reports` | No | No | Yes | Yes | Export filtered CSV, Excel (`.xlsx`), PDF reports & audit CSV within jurisdiction |
-| `view_analytics` | No | Yes (own scope) | Yes | Yes | View complaint analytics, location filters, and hotspot maps |
-| `support_complaint` | Yes | No | No | No | Citizens can support open local issues |
-| `withdraw_complaint` | Yes | No | No | No | Citizens can withdraw pre-assignment or request withdrawal post-assignment |
-| `export_own_data` | Yes | No | No | No | Citizens export personal data (JSON/CSV) & request account anonymization (DPDP 2023) |
-| `view_public_dashboard` | Public | Public | Public | Public | Anonymized district transparency metrics & public ticket status lookup (rate-limited, zero PII) |
+| Permission | user | employee | admin (Mandal/Urban) | super_admin (District) | state_head (State) | Scope / Rules |
+|---|---|---|---|---|---|---|
+| `submit_complaint` | Yes | No | No | No | No | Citizen picks active department + valid district/location; enters `Awaiting Assignment` |
+| `view_own` | Yes | - | - | - | - | Citizens see only their own complaints |
+| `add_images` | Yes | No | No | No | No | Own open complaint only (not Resolved/Closed); max 3 photos |
+| `submit_feedback` | Yes | No | No | No | No | Own Resolved complaint only, within 7 days, once per cycle |
+| `appeal_complaint` | Yes | No | No | No | No | Citizen appeals a `Closed` complaint once to District Super Admin |
+| `view_all` | No | Yes | Yes | Yes | Yes | Employee: assigned tasks; Admin: mandal/urban unit; Super Admin: district; State Head: statewide (read-only) |
+| `assign_task` / `assign_complaint` | No | No | Yes | Yes | No | Admin assigns inside mandal; District Super Admin can also `reassign_cross_mandal` inside district |
+| `reassign_cross_mandal` | No | No | No | Yes | No | Reassign open complaints across mandals within Super Admin's district |
+| `override_complaint_status` | No | No | No | Yes | No | District Super Admin explicit status override with mandatory audit reason (`>= 5` chars) |
+| `pause_sla` | No | No | Yes | Yes | No | Pause/resume SLA timer with mandatory reason |
+| `transfer_complaint` | No | No | Yes | Yes | No | Transfer complaint between departments (mandatory reason, resets SLA/assignment) & review withdrawals |
+| `add_internal_note` | No | Yes | Yes | Yes | No | Confidential staff-only notes hidden from citizens |
+| `merge_complaints` | No | No | Yes | Yes | No | Merge/unmerge duplicate complaints within own jurisdiction (reason required, audit logged) |
+| `accept_task` | No | Yes | No | No | No | Employee explicitly accepts an assigned task |
+| `update_task_status` / `update_status_remark` | No | Yes | Yes | Yes | No | Employee only on assigned tasks (closing note `>= 10` chars); State Head is strictly read-only |
+| `claim_complaint` | No | Yes | No | No | No | Disabled by default; works only when enabled for district & employee matches dept + jurisdiction |
+| `edit_complaint_fields` | No | No | Yes | Yes | No | Change department and priority (recalculates SLA); employees & State Head blocked |
+| `remove_image` | No | No | Yes | Yes | No | Soft delete image with confirmation + audit row |
+| `delete_complaint` | No | No | No | Yes | No | District Super Admin soft-deletes complaint with mandatory reason (`>= 5` chars) + audit row |
+| `manage_village_coverage` | No | No | Yes | No | No | Mandal Admin sets `small`/`medium`/`large` (defaults 1/2/3 employees) coverage targets for mandal villages |
+| `manage_employees` | No | No | Yes | No | No | Mandal Admin invites & deactivates Employees strictly inside own mandal (upward cascade on deactivation) |
+| `manage_admins` | No | No | No | Yes | No | District Super Admin invites & deactivates Mandal/Urban Admins strictly inside own district |
+| `manage_super_admins` | No | No | No | No | Yes | State Head invites & deactivates District Super Admins (last active `state_head` protected) |
+| `manage_users` | No | No | Yes (employees) | Yes (admins) | Yes (super_admins) | Service layer strictly enforces 1-tier downward rule within actor's jurisdiction |
+| `manage_moderation` | No | No | No | Yes | Yes | Lift temporary spam blocks with mandatory audit reason |
+| `view_admin_oversight` | No | No | No | Yes (district) | Yes (state) | View Admin/District KPIs, unassigned escalations, vacancies, audit logs & read-only SLA/Rules/ML |
+| `manage_locations` | No | No | No | No | Yes | Inspect location stats and reload official India Post / LGD CSV mappings |
+| `manage_departments` | No | No | No | No | Yes | Add, rename, deactivate, reactivate departments (never hard-deleted) |
+| `manage_sla` | No | No | No | No | Yes | Configure target resolution hours per department & priority |
+| `manage_priority_rules` | No | No | No | No | Yes | Edit `config/priority_rules.yaml` thresholds & aging (audit-logged) |
+| `manage_ml` | No | No | No | No | Yes | Train candidate models (never auto-activated) and manually promote |
+| `view_review_queue` | No | No | Yes (mandal) | Yes (district) | Yes (read-only) | Inspect ML low-confidence, mismatch, and low-duration-confidence items |
+| `resolve_review_item` | No | No | Yes (mandal) | Yes (district) | No | Accept ML/citizen department and record priority feedback |
+| `export_reports` | No | No | Yes | Yes | Yes | Export filtered CSV, Excel (`.xlsx`), PDF reports & audit CSV within jurisdiction |
+| `view_analytics` | No | Yes | Yes | Yes | Yes | View complaint analytics, location filters, and hotspot maps within jurisdiction |
+| `support_complaint` | Yes | No | No | No | No | Citizens can support open local issues |
+| `withdraw_complaint` | Yes | No | No | No | No | Citizens can withdraw pre-assignment or request withdrawal post-assignment |
+| `export_own_data` | Yes | No | No | No | No | Citizens export personal data (JSON/CSV) & request account anonymization (DPDP 2023) |
+| `view_public_dashboard` | Public | Public | Public | Public | Public | Anonymized district/ward transparency metrics (`<5` suppressed) & public ticket lookup (zero PII) |
 
 > All permissions and scopes are enforced in the service layer (`core/`), not only in the UI.
 

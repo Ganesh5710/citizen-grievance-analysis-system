@@ -103,6 +103,9 @@ def compute_similarity_scores(
 
 def _check_admin_jurisdiction_in_conn(conn, actor: dict, district_id: int | None, department_id: int) -> None:
     if actor.get("role") == "super_admin":
+        a_dist = actor.get("district_id")
+        if a_dist is not None and (district_id is None or int(district_id) != int(a_dist)):
+            raise PermissionError("District Super Admin can only merge complaints inside their own district.")
         return
     if actor.get("role") != "admin":
         raise PermissionError("Admin or Super Admin role required.")

@@ -284,7 +284,7 @@ def save_priority_rules(
 
 
 def get_priority_rule_audit_logs(actor: dict | None, limit: int = 50) -> list[dict]:
-    require(actor, "manage_priority_rules")
+    require(actor, "view_admin_oversight")
     with closing(get_connection()) as conn:
         rows = conn.execute(
             "SELECT * FROM priority_rule_audit ORDER BY created_at DESC, id DESC LIMIT ?",

@@ -16,7 +16,7 @@ from core.logging_setup import get_logger
 from core.security import generate_temp_password, hash_password
 
 _logger = get_logger("database")
-_CGS_SCHEMA_REV = "2026-11-28-r2"
+_CGS_SCHEMA_REV = "2026-11-29-p1"
 
 # ---------------------------------------------------------------------------
 # Path & DATABASE_URL abstraction
@@ -291,6 +291,9 @@ CREATE TABLE IF NOT EXISTS users (
     confirmed_spam_count  INTEGER NOT NULL DEFAULT 0,
     spam_blocked_until    TEXT,
     anonymized_at         TEXT,
+    employee_id           TEXT DEFAULT '',
+    needs_jurisdiction    INTEGER NOT NULL DEFAULT 0,
+    mobile_verified       INTEGER NOT NULL DEFAULT 0,
     created_at            TEXT DEFAULT (datetime('now'))
 );
 
@@ -599,6 +602,53 @@ CREATE TABLE IF NOT EXISTS invite_tokens (
     used_at    TEXT,
     created_at TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS jurisdiction_units (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    unit_type       TEXT NOT NULL CHECK(unit_type IN ('state','district','mandal','urban_body','town_village')),
+    name            TEXT NOT NULL,
+    parent_id       INTEGER REFERENCES jurisdiction_units(id),
+    state_id        INTEGER REFERENCES states(id),
+    district_id     INTEGER REFERENCES districts(id),
+    mandal_id       INTEGER REFERENCES mandals(id),
+    town_village_id INTEGER REFERENCES towns_villages(id),
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_jurisdictions (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id              INTEGER NOT NULL REFERENCES users(id),
+    jurisdiction_unit_id INTEGER NOT NULL REFERENCES jurisdiction_units(id),
+    is_primary           INTEGER NOT NULL DEFAULT 1,
+    assigned_by          INTEGER REFERENCES users(id),
+    created_at           TEXT DEFAULT (datetime('now')),
+    UNIQUE(user_id, jurisdiction_unit_id)
+);
+
+CREATE TABLE IF NOT EXISTS village_coverage (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    town_village_id  INTEGER NOT NULL UNIQUE REFERENCES towns_villages(id),
+    mandal_id        INTEGER NOT NULL REFERENCES mandals(id),
+    district_id      INTEGER NOT NULL REFERENCES districts(id),
+    size_category    TEXT NOT NULL DEFAULT 'small' CHECK(size_category IN ('small','medium','large')),
+    target_employees INTEGER NOT NULL DEFAULT 1 CHECK(target_employees >= 1 AND target_employees <= 50),
+    updated_by       INTEGER REFERENCES users(id),
+    updated_at       TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id    INTEGER,
+    actor       TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id   TEXT DEFAULT '',
+    old_value   TEXT DEFAULT '',
+    new_value   TEXT DEFAULT '',
+    reason      TEXT DEFAULT '',
+    created_at  TEXT DEFAULT (datetime('now'))
+);
 """
 
 _DEFAULT_DEPARTMENTS = [
@@ -635,6 +685,7 @@ DEFAULT_SLA_HOURS: dict[str, int] = {
 }
 
 _DEMO_ACCOUNT_SPECS = [
+    ("statehead",  "State Head",   "state_head",  None,    "CGS_SEED_STATEHEAD_PASSWORD"),
     ("superadmin", "Super Admin",  "super_admin", None,    "CGS_SEED_SUPERADMIN_PASSWORD"),
     ("admin",      "Admin User",   "admin",       None,    "CGS_SEED_ADMIN_PASSWORD"),
     ("employee",   "Employee One", "employee",    "Water", "CGS_SEED_EMPLOYEE_PASSWORD"),
@@ -732,6 +783,9 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
         ("confirmed_spam_count",  "INTEGER NOT NULL DEFAULT 0"),
         ("spam_blocked_until",    "TEXT"),
         ("anonymized_at",         "TEXT"),
+        ("employee_id",           "TEXT DEFAULT ''"),
+        ("needs_jurisdiction",    "INTEGER NOT NULL DEFAULT 0"),
+        ("mobile_verified",       "INTEGER NOT NULL DEFAULT 0"),
     ]
     for col_name, col_def in add_cols:
         if col_name not in cols:
@@ -772,6 +826,9 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
                 confirmed_spam_count  INTEGER NOT NULL DEFAULT 0,
                 spam_blocked_until    TEXT,
                 anonymized_at         TEXT,
+                employee_id           TEXT DEFAULT '',
+                needs_jurisdiction    INTEGER NOT NULL DEFAULT 0,
+                mobile_verified       INTEGER NOT NULL DEFAULT 0,
                 created_at            TEXT DEFAULT (datetime('now'))
             )
         """)
@@ -1092,6 +1149,103 @@ def _backfill_structured_locations_in_conn(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_to_5_tier_roles(conn: sqlite3.Connection) -> None:
+    """
+    Non-destructive 5-tier role migration:
+      - If a pre-existing DB has zero 'state_head' rows and an active global 'super_admin'
+        (district_id IS NULL) without a prior MIGRATE_ROLE_5_TIER marker, promote the
+        earliest global 'super_admin' to 'state_head' and audit-log it as actor='system'.
+      - Flag any active staff lacking district/mandal scope with needs_jurisdiction = 1.
+      - Sync existing states/districts/mandals into `jurisdiction_units` idempotently.
+    """
+    already_done = conn.execute(
+        "SELECT 1 FROM audit_logs WHERE action = 'MIGRATE_ROLE_5_TIER' LIMIT 1"
+    ).fetchone()
+    if already_done is None:
+        has_state_head = conn.execute(
+            "SELECT 1 FROM users WHERE role = 'state_head' LIMIT 1"
+        ).fetchone()
+        if has_state_head is None:
+            legacy_sa = conn.execute(
+                """
+                SELECT id, username FROM users
+                WHERE role = 'super_admin' AND district_id IS NULL AND is_active = 1
+                ORDER BY id ASC LIMIT 1
+                """
+            ).fetchone()
+            if legacy_sa is not None:
+                conn.execute(
+                    "UPDATE users SET role = 'state_head', needs_jurisdiction = 0 WHERE id = ?",
+                    (legacy_sa["id"],),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_logs
+                        (actor_id, actor, action, target_type, target_id, old_value, new_value, reason)
+                    VALUES (NULL, 'system', 'MIGRATE_ROLE_5_TIER', 'user', ?, 'super_admin', 'state_head',
+                            'Promoted legacy global super_admin to state_head under 5-tier hierarchy')
+                    """,
+                    (str(legacy_sa["id"]),),
+                )
+                # Flag legacy staff without required scope (without deleting any data)
+                conn.execute(
+                    """
+                    UPDATE users SET needs_jurisdiction = 1
+                    WHERE is_active = 1
+                      AND (
+                        (role = 'super_admin' AND district_id IS NULL)
+                        OR (role = 'admin' AND mandal_id IS NULL)
+                        OR (role = 'employee' AND (district_id IS NULL OR mandal_id IS NULL))
+                      )
+                    """
+                )
+        conn.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_id, actor, action, target_type, target_id, old_value, new_value, reason)
+            VALUES (NULL, 'system', 'MIGRATE_ROLE_5_TIER', 'schema', '5tier', '4tier', '5tier',
+                    '5-tier role schema checked/initialized')
+            """
+        )
+
+    # Idempotent sync of existing state/district/mandal hierarchy into jurisdiction_units
+    conn.execute(
+        """
+        INSERT INTO jurisdiction_units (unit_type, name, parent_id, state_id, is_active)
+        SELECT 'state', s.name, NULL, s.id, COALESCE(s.is_active, 1)
+        FROM states s
+        WHERE NOT EXISTS (
+            SELECT 1 FROM jurisdiction_units ju WHERE ju.unit_type = 'state' AND ju.state_id = s.id
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO jurisdiction_units (unit_type, name, parent_id, state_id, district_id, is_active)
+        SELECT 'district', d.name,
+               (SELECT ju.id FROM jurisdiction_units ju WHERE ju.unit_type = 'state' AND ju.state_id = d.state_id LIMIT 1),
+               d.state_id, d.id, COALESCE(d.is_active, 1)
+        FROM districts d
+        WHERE NOT EXISTS (
+            SELECT 1 FROM jurisdiction_units ju WHERE ju.unit_type = 'district' AND ju.district_id = d.id
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO jurisdiction_units (unit_type, name, parent_id, state_id, district_id, mandal_id, is_active)
+        SELECT 'mandal', m.name,
+               (SELECT ju.id FROM jurisdiction_units ju WHERE ju.unit_type = 'district' AND ju.district_id = m.district_id LIMIT 1),
+               d.state_id, m.district_id, m.id, COALESCE(m.is_active, 1)
+        FROM mandals m
+        LEFT JOIN districts d ON d.id = m.district_id
+        WHERE NOT EXISTS (
+            SELECT 1 FROM jurisdiction_units ju WHERE ju.unit_type = 'mandal' AND ju.mandal_id = m.id
+        )
+        """
+    )
+
+
 def init_db() -> None:
     """Create all tables and run schema migrations idempotently."""
     db_path = get_db_path()
@@ -1250,8 +1404,17 @@ def init_db() -> None:
                     ON towns_villages(district_id, mandal_id, is_active);
                 CREATE INDEX IF NOT EXISTS idx_complaints_digipin
                     ON complaints(digipin);
+                CREATE INDEX IF NOT EXISTS idx_ju_type_dist
+                    ON jurisdiction_units(unit_type, district_id, mandal_id, is_active);
+                CREATE INDEX IF NOT EXISTS idx_uj_user
+                    ON user_jurisdictions(user_id, jurisdiction_unit_id);
+                CREATE INDEX IF NOT EXISTS idx_vc_mandal
+                    ON village_coverage(mandal_id, district_id);
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_action_time
+                    ON audit_logs(action, created_at);
                 """
             )
+            _migrate_to_5_tier_roles(conn)
         conn.execute("PRAGMA foreign_keys = ON")
     finally:
         conn.close()

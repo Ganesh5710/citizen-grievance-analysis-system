@@ -77,6 +77,10 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
             conn.execute("INSERT OR IGNORE INTO areas (id, district_id, name, latitude, longitude, is_active) VALUES (1, 1, 'Arundelpet S.O', 16.3067, 80.4365, 1)")
             conn.execute("INSERT OR IGNORE INTO pincodes (pincode, area_id, district_id, state_id) VALUES ('522002', 1, 1, 1)")
             conn.commit()
+        sh_first = auth_mod.login("statehead", "SeedTest@123")
+        assert sh_first is not None and sh_first["must_change_password"] is True
+        cls.statehead = auth_mod.change_own_password(sh_first, "SeedTest@123", "StateSecret@123")
+
         sa_first = auth_mod.login("superadmin", "SeedTest@123")
         assert sa_first is not None and sa_first["must_change_password"] is True
         cls.superadmin = auth_mod.change_own_password(sa_first, "SeedTest@123", "SuperSecret@123")
@@ -84,11 +88,16 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         adm_first = auth_mod.login("admin", "SeedTest@123")
         assert adm_first is not None and adm_first["must_change_password"] is True
         cls.admin_demo = auth_mod.change_own_password(adm_first, "SeedTest@123", "AdminSecret@123")
+        cls.admin_demo = auth_mod.update_admin_jurisdiction(cls.superadmin, cls.admin_demo["id"], [1])
+
+        cls.admin_user = auth_mod.create_admin_account(
+            cls.superadmin, "adm_main", "Main Admin", "Admin@123", district_ids=[1]
+        )
 
         emp_first = auth_mod.login("employee", "SeedTest@123")
         assert emp_first is not None and emp_first["must_change_password"] is True
         cls.emp_water_1 = auth_mod.change_own_password(emp_first, "SeedTest@123", "EmpSecret@123")
-        cls.emp_water_1 = auth_mod.set_user_jurisdiction(cls.superadmin, cls.emp_water_1["id"], 1)
+        cls.emp_water_1 = auth_mod.set_user_jurisdiction(cls.admin_user, cls.emp_water_1["id"], 1)
 
         cls.depts = dept_mod.get_active_departments()
         cls.water = next(d for d in cls.depts if d["name"] == "Water")
@@ -98,11 +107,8 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         cls.sanitation = next(d for d in cls.depts if d["name"] == "Sanitation")
 
         cls.emp_roads = auth_mod.create_user_account(
-            cls.superadmin, "emp_roads", "Roads Emp", "Roads@123", "employee",
+            cls.admin_user, "emp_roads", "Roads Emp", "Roads@123", "employee",
             department_id=cls.roads["id"], district_id=1,
-        )
-        cls.admin_user = auth_mod.create_admin_account(
-            cls.superadmin, "adm_main", "Main Admin", "Admin@123", district_ids=[1]
         )
         cls.citizen_a = auth_mod.register("citizen_a", "Citizen A", "Password@1")
         cls.citizen_b = auth_mod.register("citizen_b", "Citizen B", "Password@2")
@@ -131,11 +137,11 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
                 self.citizen_a, 999999, "Valid complaint text here", "Block A", pincode="522002", area_id=1
             )
 
-        custom = dept_mod.create_department(self.superadmin, "Parks", "Parks and open grounds")
+        custom = dept_mod.create_department(self.statehead, "Parks", "Parks and open grounds")
         inc_before = comp_mod.submit_complaint(
             self.citizen_a, custom["id"], "Broken bench in city park", "Central Park", pincode="522002", area_id=1
         )
-        dept_mod.set_department_active(self.superadmin, custom["id"], False)
+        dept_mod.set_department_active(self.statehead, custom["id"], False)
 
         # Hidden from active citizen list
         self.assertNotIn(custom["id"], [d["id"] for d in dept_mod.get_active_departments()])
@@ -309,13 +315,13 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
     # ==================================================================
 
     def test_08_no_district_rejected_no_auto_assign_and_suggested_employee(self):
-        dept_lb = dept_mod.create_department(self.superadmin, "Lighting", "Street lights maintenance")
+        dept_lb = dept_mod.create_department(self.statehead, "Lighting", "Street lights maintenance")
         e1 = auth_mod.create_user_account(
-            self.superadmin, "emp_lb1", "LB Emp 1", "Pass@1234", "employee",
+            self.admin_user, "emp_lb1", "LB Emp 1", "Pass@1234", "employee",
             department_id=dept_lb["id"], district_id=1,
         )
         e2 = auth_mod.create_user_account(
-            self.superadmin, "emp_lb2", "LB Emp 2", "Pass@1234", "employee",
+            self.admin_user, "emp_lb2", "LB Emp 2", "Pass@1234", "employee",
             department_id=dept_lb["id"], district_id=1,
         )
 
@@ -348,7 +354,7 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         self.assertEqual(sug2["id"], e2["id"])
 
         # Department with no active employees -> no suggestion, stays unassigned
-        dept_empty = dept_mod.create_department(self.superadmin, "DrainageEmpty", "Storm drains")
+        dept_empty = dept_mod.create_department(self.statehead, "DrainageEmpty", "Storm drains")
         i3 = comp_mod.submit_complaint(
             self.citizen_a, dept_empty["id"], "Storm drain clogged near bridge", "Bridge", pincode="522002", area_id=1
         )
@@ -357,7 +363,7 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         self.assertIsNone(comp_mod.get_suggested_employee(self.admin_user, c3["id"]))
 
     def test_09_employee_scope_claim_restricted_and_admin_reassign(self):
-        dept_c = dept_mod.create_department(self.superadmin, "Housing", "Public housing maintenance")
+        dept_c = dept_mod.create_department(self.statehead, "Housing", "Public housing maintenance")
         inc = comp_mod.submit_complaint(
             self.citizen_a, dept_c["id"], "Roof leakage in municipal quarters", "Block D",
             pincode="522002", area_id=1,
@@ -366,11 +372,11 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         self.assertIsNone(comp["assigned_to"])
 
         h_emp1 = auth_mod.create_user_account(
-            self.superadmin, "emp_house1", "House Emp 1", "Pass@1234", "employee",
+            self.admin_user, "emp_house1", "House Emp 1", "Pass@1234", "employee",
             department_id=dept_c["id"], district_id=1,
         )
         h_emp2 = auth_mod.create_user_account(
-            self.superadmin, "emp_house2", "House Emp 2", "Pass@1234", "employee",
+            self.admin_user, "emp_house2", "House Emp 2", "Pass@1234", "employee",
             department_id=dept_c["id"], district_id=1,
         )
 
@@ -424,10 +430,12 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         self.assertIsNone(after_dept["assigned_to"])
 
     def test_10_sla_due_at_recalc_and_escalations(self):
-        # Customize Water / High SLA to 4 hours
-        sla_mod.update_sla_policy(self.superadmin, self.water["id"], "High", 4)
+        # Customize Water / High SLA to 4 hours (state_head only; super_admin/admin denied)
+        sla_mod.update_sla_policy(self.statehead, self.water["id"], "High", 4)
         with self.assertRaises(PermissionError):
             sla_mod.update_sla_policy(self.admin_user, self.water["id"], "High", 10)
+        with self.assertRaises(PermissionError):
+            sla_mod.update_sla_policy(self.superadmin, self.water["id"], "High", 10)
 
         inc = comp_mod.submit_complaint(
             self.citizen_a,
@@ -468,9 +476,9 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         self.assertGreaterEqual(len(sys_rows), 2)
 
     def test_11_feedback_reopen_closing_remark_and_7day_autoclose(self):
-        dept_fb = dept_mod.create_department(self.superadmin, "FeedbackDept", "Feedback workflow testing")
+        dept_fb = dept_mod.create_department(self.statehead, "FeedbackDept", "Feedback workflow testing")
         emp_fb = auth_mod.create_user_account(
-            self.superadmin, "emp_fb", "FB Emp", "Pass@1234", "employee",
+            self.admin_user, "emp_fb", "FB Emp", "Pass@1234", "employee",
             department_id=dept_fb["id"], district_id=1,
         )
         inc = comp_mod.submit_complaint(
@@ -587,28 +595,28 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
         u = auth_mod.register("reg_user1", "Reg User", "ValidPass@1")
         self.assertEqual(u["role"], "user")
 
-        # Self & last super_admin protection
+        # Self & last state_head protection
         with self.assertRaises(ValueError):
-            auth_mod.set_user_active(self.superadmin, self.superadmin["id"], False)
+            auth_mod.set_user_active(self.statehead, self.statehead["id"], False)
         with self.assertRaises(ValueError):
-            auth_mod.change_user_role(self.superadmin, self.superadmin["id"], "admin")
+            auth_mod.change_user_role(self.statehead, self.statehead["id"], "super_admin")
 
         # Employee creation requires department_id
         with self.assertRaises(ValueError):
-            auth_mod.create_user_account(self.superadmin, "nodept_emp", "No Dept", "Pass@1234", "employee")
+            auth_mod.create_user_account(self.admin_user, "nodept_emp", "No Dept", "Pass@1234", "employee")
 
         # Deactivate citizen_b -> cannot login, old complaints preserved
         inc_b = comp_mod.submit_complaint(
             self.citizen_b, self.water["id"], "Water meter leaking outside house", "House 12",
             pincode="522002", area_id=1,
         )
-        auth_mod.set_user_active(self.superadmin, self.citizen_b["id"], False)
+        auth_mod.set_user_active(self.statehead, self.citizen_b["id"], False)
         self.assertIsNone(auth_mod.login("citizen_b", "Password@2"))
         self.assertIn(inc_b, [c["incident_id"] for c in comp_mod.get_complaints(self.admin_user)])
-        auth_mod.set_user_active(self.superadmin, self.citizen_b["id"], True)
+        auth_mod.set_user_active(self.statehead, self.citizen_b["id"], True)
 
         # Password reset forces change on next login
-        temp_pw = auth_mod.reset_user_password(self.superadmin, u["id"])
+        temp_pw = auth_mod.reset_user_password(self.statehead, u["id"])
         logged = auth_mod.login("reg_user1", temp_pw)
         self.assertIsNotNone(logged)
         self.assertTrue(logged["must_change_password"])
@@ -733,7 +741,7 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
             os.environ["CGS_DB_PATH"] = rand_db
             db_mod.init_db()
             creds = db_mod.seed_demo_accounts()
-            self.assertEqual(set(creds.keys()), {"superadmin", "admin", "employee"})
+            self.assertEqual(set(creds.keys()), {"statehead", "superadmin", "admin", "employee"})
             for uname, pw in creds.items():
                 self.assertGreaterEqual(len(pw), 12)
                 self.assertNotEqual(pw, "Admin@123")

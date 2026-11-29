@@ -68,6 +68,17 @@ def get_review_queue(
     if status_filter in ("Pending", "Resolved"):
         where.append("rq.status = ?")
         params.append(status_filter)
+    role = actor.get("role")
+    if role == "super_admin" and actor.get("district_id") is not None:
+        where.append("c.district_id = ?")
+        params.append(int(actor["district_id"]))
+    elif role == "admin":
+        if actor.get("mandal_id") is not None:
+            where.append("c.mandal_id = ?")
+            params.append(int(actor["mandal_id"]))
+        elif actor.get("district_id") is not None:
+            where.append("c.district_id = ?")
+            params.append(int(actor["district_id"]))
 
     sql = f"""
         SELECT rq.*,
@@ -97,14 +108,28 @@ def get_review_queue(
 
 def count_pending_review_items(actor: dict | None) -> int:
     require(actor, "view_review_queue")
+    where = ["rq.status = 'Pending'", "c.is_deleted = 0"]
+    params: list[Any] = []
+    role = actor.get("role")
+    if role == "super_admin" and actor.get("district_id") is not None:
+        where.append("c.district_id = ?")
+        params.append(int(actor["district_id"]))
+    elif role == "admin":
+        if actor.get("mandal_id") is not None:
+            where.append("c.mandal_id = ?")
+            params.append(int(actor["mandal_id"]))
+        elif actor.get("district_id") is not None:
+            where.append("c.district_id = ?")
+            params.append(int(actor["district_id"]))
     with closing(get_connection()) as conn:
         row = conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS cnt
             FROM review_queue rq
             JOIN complaints c ON c.id = rq.complaint_id
-            WHERE rq.status = 'Pending' AND c.is_deleted = 0
-            """
+            WHERE {' AND '.join(where)}
+            """,
+            params,
         ).fetchone()
     return int(row["cnt"]) if row else 0
 
@@ -356,7 +381,7 @@ def sync_ml_models_registry() -> None:
 
 
 def list_ml_models(actor: dict | None) -> list[dict]:
-    require(actor, "manage_ml")
+    require(actor, "view_admin_oversight")
     sync_ml_models_registry()
     with closing(get_connection()) as conn:
         rows = conn.execute(

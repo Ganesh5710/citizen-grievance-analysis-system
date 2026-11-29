@@ -147,7 +147,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
         )
 
         cls.emp_guntur_w1 = auth_mod.create_user_account(
-            cls.superadmin,
+            cls.admin_guntur,
             "emp_gnt_w1",
             "Guntur Water Emp 1",
             "EmpPass@123",
@@ -156,7 +156,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
             district_id=cls.guntur_id,
         )
         cls.emp_guntur_w2 = auth_mod.create_user_account(
-            cls.superadmin,
+            cls.admin_guntur,
             "emp_gnt_w2",
             "Guntur Water Emp 2",
             "EmpPass@123",
@@ -165,7 +165,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
             district_id=cls.guntur_id,
         )
         cls.emp_guntur_e1 = auth_mod.create_user_account(
-            cls.superadmin,
+            cls.admin_guntur,
             "emp_gnt_e1",
             "Guntur Elec Emp 1",
             "EmpPass@123",
@@ -174,7 +174,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
             district_id=cls.guntur_id,
         )
         cls.emp_vizag_w1 = auth_mod.create_user_account(
-            cls.superadmin,
+            cls.admin_vizag,
             "emp_vzg_w1",
             "Vizag Water Emp 1",
             "EmpPass@123",
@@ -440,7 +440,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
             district_ids=[self.nandyal_id],
         )
         emp_nandyal = auth_mod.create_user_account(
-            self.superadmin,
+            adm_nandyal,
             "emp_nandyal",
             "Nandyal Emp",
             "EmpPass@123",

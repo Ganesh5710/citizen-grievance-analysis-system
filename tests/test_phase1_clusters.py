@@ -84,7 +84,7 @@ class TestPhase1DuplicateClusters(unittest.TestCase):
         cls.adm_gnt = auth_mod.create_admin_account(cls.sa, "p1_adm_gnt", "Gnt Admin", "Pass@1234", [1])
         cls.adm_vzg = auth_mod.create_admin_account(cls.sa, "p1_adm_vzg", "Vzg Admin", "Pass@1234", [2])
         cls.emp_gnt_w = auth_mod.create_user_account(
-            cls.sa, "p1_emp_w", "Gnt Water Emp", "Pass@1234", "employee",
+            cls.adm_gnt, "p1_emp_w", "Gnt Water Emp", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.citizens = [

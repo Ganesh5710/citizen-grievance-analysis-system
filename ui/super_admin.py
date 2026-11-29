@@ -15,16 +15,14 @@ import pandas as pd
 import streamlit as st
 
 from core.auth import (
-    change_user_role,
-    create_admin_account,
-    create_user_account,
     get_all_users,
+    get_audit_logs,
+    get_staff_vacancies,
+    invite_staff_member,
     reassign_district_to_admin,
     reset_user_password,
     set_user_active,
     set_user_department,
-    set_user_jurisdiction,
-    update_admin_jurisdiction,
 )
 from core.departments import (
     create_department,
@@ -34,13 +32,17 @@ from core.departments import (
     set_department_active,
 )
 from core.locations import (
+    create_urban_body_unit,
     get_default_state,
     get_districts,
+    get_jurisdiction_units,
     get_location_stats,
     get_mandals,
+    get_towns_villages,
     reload_locations_admin,
     set_district_self_claim,
 )
+from core.permissions import ALLOWED_CHILD_ROLE
 from core.ml_service import activate_ml_model, list_ml_models, retrain_ml_models
 from core.moderation import get_moderation_audit_logs, lift_spam_block
 from core.oversight import (
@@ -68,149 +70,172 @@ from ui.shared import (
     render_staff_dashboard,
 )
 
-ALL_ROLES = ["user", "employee", "admin", "super_admin"]
+ALL_ROLES = ["user", "employee", "admin", "super_admin", "state_head"]
 
 
-def _render_user_management(user: dict) -> None:
-    """Create accounts with any role, manage status/role/department/passwords, and list all users."""
-    if "sa_user_flash" in st.session_state:
-        st.success(st.session_state.pop("sa_user_flash"))
-    if "sa_temp_pw_notice" in st.session_state:
-        notice = st.session_state.pop("sa_temp_pw_notice")
+def render_invite_subordinate_panel(user: dict, *, key_prefix: str = "sa") -> None:
+    """
+    Shared 1-tier downward staff invite UI:
+      - state_head  -> invites District Super Admin
+      - super_admin -> invites Mandal / Urban Admin (within own district)
+      - admin       -> invites Employee (within own mandal & 1+ villages/towns)
+    """
+    child_role = ALLOWED_CHILD_ROLE.get(user.get("role", ""))
+    if not child_role:
+        return
+
+    flash_key = f"{key_prefix}_inv_flash"
+    link_key = f"{key_prefix}_inv_link"
+    if flash_key in st.session_state:
+        st.success(st.session_state.pop(flash_key))
+    if link_key in st.session_state:
+        info = st.session_state.pop(link_key)
+        st.info(
+            f"Invite created for {info['email']} ({info['role']}), expires {info['expires_at']} UTC."
+        )
+        if info.get("setup_url"):
+            st.code(info["setup_url"], language="text")
+
+    role_title = child_role.replace("_", " ").title()
+    st.markdown(f"### Invite {role_title}")
+    gen = st.session_state.get(f"{key_prefix}_inv_gen", 0)
+
+    all_districts = get_districts(active_only=True)
+    dist_map = {d["id"]: d["name"] for d in all_districts}
+    active_depts = get_active_departments()
+    dept_map = {d["id"]: d["name"] for d in active_depts}
+
+    inv_dist_id = user.get("district_id")
+    inv_mandal_id = user.get("mandal_id")
+    inv_urban_id = None
+    inv_dept_id = None
+    inv_tv_ids: list[int] = []
+
+    col_j1, col_j2 = st.columns(2)
+    if child_role == "super_admin":
+        with col_j1:
+            if dist_map:
+                inv_dist_id = st.selectbox(
+                    "Assign District",
+                    options=list(dist_map.keys()),
+                    format_func=lambda did: dist_map[did],
+                    key=f"{key_prefix}_inv_dist_{gen}",
+                )
+            else:
+                st.warning("Load districts first before inviting a District Super Admin.")
+    elif child_role == "admin":
+        with col_j1:
+            if inv_dist_id is None and dist_map:
+                inv_dist_id = st.selectbox(
+                    "District Scope",
+                    options=list(dist_map.keys()),
+                    format_func=lambda did: dist_map[did],
+                    key=f"{key_prefix}_inv_dist_{gen}",
+                )
+            elif inv_dist_id is not None:
+                st.text_input(
+                    "District Scope",
+                    value=dist_map.get(inv_dist_id, f"District #{inv_dist_id}"),
+                    disabled=True,
+                    key=f"{key_prefix}_inv_dist_ro_{gen}",
+                )
+        with col_j2:
+            if inv_dist_id is not None:
+                mandals = get_mandals(inv_dist_id, active_only=True)
+                urbans = get_jurisdiction_units(unit_type="urban_body", district_id=inv_dist_id)
+                unit_opts: list[tuple[str, int, str]] = [
+                    ("mandal", m["id"], f"Mandal: {m['name']}") for m in mandals
+                ] + [
+                    ("urban_body", u["id"], f"Urban Body: {u['name']}") for u in urbans
+                ]
+                if unit_opts:
+                    sel_unit = st.selectbox(
+                        "Mandal / Urban Body Unit",
+                        options=unit_opts,
+                        format_func=lambda tup: tup[2],
+                        key=f"{key_prefix}_inv_unit_{gen}",
+                    )
+                    if sel_unit[0] == "mandal":
+                        inv_mandal_id = sel_unit[1]
+                    else:
+                        inv_urban_id = sel_unit[1]
+                else:
+                    st.caption("No mandals or urban bodies found for this district.")
+    elif child_role == "employee":
+        with col_j1:
+            if dept_map:
+                inv_dept_id = st.selectbox(
+                    "Department",
+                    options=list(dept_map.keys()),
+                    format_func=lambda did: dept_map[did],
+                    key=f"{key_prefix}_inv_dept_{gen}",
+                )
+        with col_j2:
+            if inv_mandal_id is not None:
+                tv_rows = get_towns_villages(mandal_id=inv_mandal_id, active_only=True)
+                if tv_rows:
+                    tv_map = {t["id"]: t["name"] for t in tv_rows}
+                    inv_tv_ids = st.multiselect(
+                        "Assign Village(s) / Town(s) (min 1)",
+                        options=list(tv_map.keys()),
+                        format_func=lambda tid: tv_map[tid],
+                        key=f"{key_prefix}_inv_tvs_{gen}",
+                    )
+                else:
+                    st.caption("Mandal-level assignment (no sub-villages loaded).")
+
+    with st.form(key=f"{key_prefix}_invite_form_{gen}", clear_on_submit=False):
+        c1, c2 = st.columns(2)
+        with c1:
+            inv_name = st.text_input("Full Name", key=f"{key_prefix}_inv_name_{gen}", placeholder="e.g. Ravi Kumar")
+            inv_email = st.text_input("Official Email", key=f"{key_prefix}_inv_email_{gen}", placeholder="name@ap.gov.in")
+        with c2:
+            inv_emp_id = st.text_input("Employee ID", key=f"{key_prefix}_inv_empid_{gen}", placeholder="e.g. AP-EMP-1024")
+            inv_phone = st.text_input("Mobile Number (optional)", key=f"{key_prefix}_inv_phone_{gen}", placeholder="+919876543210")
+
+        submit_inv = st.form_submit_button(f"Send 48h {role_title} Invite", type="primary")
+
+    if submit_inv:
+        try:
+            res = invite_staff_member(
+                user,
+                email=inv_email.strip(),
+                full_name=inv_name.strip(),
+                phone=inv_phone.strip(),
+                employee_id=inv_emp_id.strip(),
+                role=child_role,
+                department_id=inv_dept_id,
+                district_id=inv_dist_id,
+                mandal_id=inv_mandal_id,
+                urban_body_unit_id=inv_urban_id,
+                town_village_ids=inv_tv_ids or None,
+            )
+            st.session_state[flash_key] = f"Sent 48-hour setup invite to {res['email']} ({res['role']})."
+            st.session_state[link_key] = res
+            st.session_state[f"{key_prefix}_inv_gen"] = gen + 1
+            st.rerun()
+        except (PermissionError, ValueError) as exc:
+            st.error(str(exc))
+
+
+def _render_user_management(user: dict, *, key_prefix: str = "sa") -> None:
+    """Hierarchical subordinate user lifecycle panel (1 tier below actor)."""
+    flash_key = f"{key_prefix}_user_flash"
+    pw_key = f"{key_prefix}_temp_pw_notice"
+    if flash_key in st.session_state:
+        st.success(st.session_state.pop(flash_key))
+    if pw_key in st.session_state:
+        notice = st.session_state.pop(pw_key)
         st.info(
             f"Temporary password generated for {notice['username']} "
             "(user will be forced to change it on next login):"
         )
         st.code(notice["password"], language="text")
 
-    st.markdown("### Create User Account")
-
-    active_depts = get_active_departments()
-    dept_ids = [d["id"] for d in active_depts]
-    dept_labels = {d["id"]: d["name"] for d in active_depts}
-
-    all_districts = get_districts(active_only=True)
-    dist_ids = [d["id"] for d in all_districts]
-    dist_labels = {d["id"]: d["name"] for d in all_districts}
-
-    user_form_gen = st.session_state.get("sa_user_form_gen", 0)
-    with st.form(key=f"sa_create_user_form_{user_form_gen}", clear_on_submit=False):
-        col1, col2 = st.columns(2)
-        with col1:
-            new_username = st.text_input(
-                "Username (min 3 chars, letters/digits/underscores)",
-                key=f"sa_new_username_{user_form_gen}",
-                placeholder="e.g. john_doe",
-            )
-            new_password = st.text_input(
-                "Password (min 8 chars)",
-                type="password",
-                key=f"sa_new_password_{user_form_gen}",
-            )
-            new_role = st.selectbox(
-                "Role",
-                options=ALL_ROLES,
-                key=f"sa_new_role_{user_form_gen}",
-            )
-            new_district_id = st.selectbox(
-                "District Jurisdiction (for employee / single-district)",
-                options=[None, *dist_ids],
-                format_func=lambda did: "None (Unscoped)" if did is None else dist_labels.get(did, str(did)),
-                key=f"sa_new_user_district_{user_form_gen}",
-            )
-        with col2:
-            new_full_name = st.text_input(
-                "Full Name",
-                key=f"sa_new_full_name_{user_form_gen}",
-                placeholder="e.g. John Doe",
-            )
-            confirm_password = st.text_input(
-                "Confirm Password",
-                type="password",
-                key=f"sa_confirm_password_{user_form_gen}",
-            )
-            new_dept_id = st.selectbox(
-                "Department (required when role is employee)",
-                options=[None, *dept_ids],
-                format_func=lambda did: "None (non-employee)" if did is None else dept_labels.get(did, str(did)),
-                key=f"sa_new_user_dept_{user_form_gen}",
-            )
-            new_admin_districts = st.multiselect(
-                "Admin Districts (when role is admin; defaults to selected District above)",
-                options=dist_ids,
-                format_func=lambda did: dist_labels.get(did, str(did)),
-                key=f"sa_new_admin_districts_{user_form_gen}",
-            )
-
-        new_admin_depts = st.multiselect(
-            "Admin Department Scope (optional; leave empty for all departments in assigned districts)",
-            options=dept_ids,
-            format_func=lambda did: dept_labels.get(did, str(did)),
-            key=f"sa_new_admin_depts_{user_form_gen}",
-        )
-
-        create_btn = st.form_submit_button("Create Account", type="primary")
-
-    if create_btn:
-        username_stripped = new_username.strip()
-        full_name_stripped = new_full_name.strip()
-
-        if not username_stripped:
-            st.error("Username is required.")
-        elif not full_name_stripped:
-            st.error("Full name is required.")
-        elif not new_password:
-            st.error("Password is required.")
-        elif new_password != confirm_password:
-            st.error("Passwords do not match.")
-        else:
-            try:
-                if new_role == "admin":
-                    admin_dids = list(new_admin_districts)
-                    if not admin_dids and new_district_id is not None:
-                        admin_dids = [new_district_id]
-                    if admin_dids:
-                        create_admin_account(
-                            user,
-                            username_stripped,
-                            full_name_stripped,
-                            new_password,
-                            district_ids=admin_dids,
-                            department_ids=list(new_admin_depts) if new_admin_depts else None,
-                        )
-                    else:
-                        create_user_account(
-                            user,
-                            username_stripped,
-                            full_name_stripped,
-                            new_password,
-                            new_role,
-                        )
-                else:
-                    create_user_account(
-                        user,
-                        username_stripped,
-                        full_name_stripped,
-                        new_password,
-                        new_role,
-                        department_id=new_dept_id if new_role == "employee" else None,
-                        district_id=new_district_id if new_role == "employee" else None,
-                    )
-                st.session_state["sa_user_flash"] = (
-                    f"Account created for {full_name_stripped} ({username_stripped}) "
-                    f"with role {new_role}."
-                )
-                st.session_state["sa_user_form_gen"] = user_form_gen + 1
-                st.rerun()
-            except PermissionError as exc:
-                st.error(f"Permission denied: {exc}")
-            except ValueError as exc:
-                st.error(f"Validation error: {exc}")
-            except Exception as exc:
-                st.error(f"Unexpected error: {exc}")
+    render_invite_subordinate_panel(user, key_prefix=key_prefix)
 
     st.markdown("---")
-    st.markdown("### All Registered Users")
+    st.markdown("### Subordinate Accounts")
 
     try:
         all_users = get_all_users(user)
@@ -222,131 +247,84 @@ def _render_user_management(user: dict) -> None:
         return
 
     if not all_users:
-        st.info("No users found in the system.")
+        st.info("No subordinate accounts registered in your scope yet.")
         return
 
     def _fmt_user_jur(u: dict) -> str:
-        if u["role"] == "admin":
-            jurs = u.get("admin_jurisdictions") or []
-            dnames = sorted({j["district_name"] for j in jurs if j.get("district_name")})
-            return ", ".join(dnames) if dnames else "Legacy Unscoped"
-        if u.get("district_name"):
-            return f"{u['district_name']}" + (f" / {u['mandal_name']}" if u.get("mandal_name") else "")
-        return "-"
+        units = u.get("jurisdiction_units") or []
+        if units:
+            return ", ".join(f"{un.get('unit_name') or un.get('name', '')} ({un['unit_type']})" for un in units)
+        if u.get("district"):
+            return f"{u['district']}" + (f" / {u['mandal']}" if u.get("mandal") else "")
+        return u.get("jurisdictions") or "-"
 
     rows = [
         {
-            "ID":             u["id"],
-            "Username":       u["username"],
-            "Full Name":      u["full_name"],
-            "Role":           u["role"],
-            "Department":     u["department"] or "-",
-            "Jurisdiction":   _fmt_user_jur(u),
-            "Status":         "Active" if u["is_active"] else "Inactive",
-            "Reset Required": "Yes" if u["must_change_password"] else "No",
-            "Created At":     u["created_at"],
+            "ID":           u["id"],
+            "Username":     u["username"],
+            "Full Name":    u["full_name"],
+            "Employee ID":  u.get("employee_id") or "-",
+            "Role":         u["role"],
+            "Department":   u["department"] or "-",
+            "Jurisdiction": _fmt_user_jur(u),
+            "Status":       "Active" if u["is_active"] else "Inactive",
+            "Email Verified": "Yes" if u["email_verified"] else "Pending Setup",
+            "Created At":   u["created_at"],
         }
         for u in all_users
     ]
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-    st.caption(f"{len(all_users)} user(s) registered")
+    st.caption(f"{len(all_users)} account(s) visible in your scope")
+
+    child_role = ALLOWED_CHILD_ROLE.get(user.get("role", ""))
+    manageable = [
+        u for u in all_users
+        if u["id"] != user.get("id") and (u["role"] == child_role or user.get("role") == "state_head")
+    ]
+    if not manageable:
+        return
 
     st.markdown("---")
-    st.markdown("### Manage Selected User")
+    st.markdown("### Manage Selected Subordinate")
 
-    all_depts = get_all_departments(user)
-    all_dept_ids = [d["id"] for d in all_depts]
-    all_dept_labels = {
-        d["id"]: (d["name"] if d["is_active"] else f"{d['name']} (Inactive)")
-        for d in all_depts
-    }
-
-    user_ids = [u["id"] for u in all_users]
+    user_ids = [u["id"] for u in manageable]
     user_labels = {
         u["id"]: f"{u['username']} ({u['full_name']}) - {u['role']} [{'Active' if u['is_active'] else 'Inactive'}]"
-        for u in all_users
+        for u in manageable
     }
 
-    select_key = "sa_manage_user_select"
+    select_key = f"{key_prefix}_manage_user_select"
     if select_key in st.session_state and st.session_state[select_key] not in user_ids:
         st.session_state[select_key] = user_ids[0]
 
     target_id = st.selectbox(
-        "Select User",
+        "Select Account",
         options=user_ids,
         format_func=lambda uid: user_labels[uid],
         key=select_key,
     )
-    target = next(u for u in all_users if u["id"] == target_id)
-    target_ver = f"{target_id}_{target['role']}_{target['department_id']}_{target.get('district_id')}_{target['is_active']}"
+    target = next(u for u in manageable if u["id"] == target_id)
+    target_ver = f"{key_prefix}_{target_id}_{target['role']}_{target.get('department_id')}_{target.get('district_id')}_{target['is_active']}"
 
-    col_role, col_dept, col_status, col_reset = st.columns([2, 2, 1, 1], vertical_alignment="bottom")
-
-    with col_role:
-        role_idx = ALL_ROLES.index(target["role"]) if target["role"] in ALL_ROLES else 0
-        updated_role = st.selectbox(
-            "Role",
-            options=ALL_ROLES,
-            index=role_idx,
-            key=f"sa_role_select_{target_ver}",
-        )
-        dept_for_role = target["department_id"]
-        if updated_role == "employee" and dept_for_role is None and all_dept_ids:
-            dept_for_role = all_dept_ids[0]
-        if st.button("Update Role", key=f"sa_update_role_btn_{target_ver}", width="stretch"):
-            try:
-                change_user_role(user, target_id, updated_role, department_id=dept_for_role)
-                st.session_state["sa_user_flash"] = (
-                    f"Updated role for {target['username']} to {updated_role}."
-                )
-                st.rerun()
-            except (PermissionError, ValueError) as exc:
-                st.error(str(exc))
-
-    with col_dept:
-        dept_opts: list[int | None] = [None, *all_dept_ids]
-        cur_did = target.get("department_id")
-        dept_idx = dept_opts.index(cur_did) if cur_did in dept_opts else 0
-        updated_did = st.selectbox(
-            "Department (employees)",
-            options=dept_opts,
-            index=dept_idx,
-            format_func=lambda did: "None" if did is None else all_dept_labels.get(did, str(did)),
-            key=f"sa_user_dept_select_{target_ver}",
-        )
-        if st.button("Update Department", key=f"sa_update_dept_btn_{target_ver}", width="stretch"):
-            try:
-                set_user_department(user, target_id, updated_did)
-                st.session_state["sa_user_flash"] = (
-                    f"Updated department for {target['username']}."
-                )
-                st.rerun()
-            except (PermissionError, ValueError) as exc:
-                st.error(str(exc))
-
+    col_status, col_reset = st.columns(2, vertical_alignment="bottom")
     with col_status:
-        action_label = "Deactivate User" if target["is_active"] else "Reactivate User"
-        if st.button(action_label, key=f"sa_toggle_active_btn_{target_ver}", width="stretch"):
+        action_label = "Deactivate Account" if target["is_active"] else "Reactivate Account"
+        if st.button(action_label, key=f"{key_prefix}_toggle_active_btn_{target_ver}", width="stretch"):
             try:
                 set_user_active(user, target_id, not target["is_active"])
                 new_state = "reactivated" if not target["is_active"] else "deactivated"
-                extra = (
-                    " Open district tasks returned to Awaiting Assignment."
-                    if (not new_state.startswith("re")) and target["role"] == "admin"
-                    else ""
-                )
-                st.session_state["sa_user_flash"] = (
-                    f"User {target['username']} {new_state}.{extra}"
-                )
+                st.session_state[flash_key] = f"User {target['username']} {new_state}."
                 st.rerun()
             except (PermissionError, ValueError) as exc:
                 st.error(str(exc))
 
     with col_reset:
-        if st.button("Reset Password", key=f"sa_reset_pw_btn_{target_ver}", width="stretch"):
+        if target["role"] == child_role and st.button(
+            "Reset Password", key=f"{key_prefix}_reset_pw_btn_{target_ver}", width="stretch"
+        ):
             try:
                 temp_pw = reset_user_password(user, target_id)
-                st.session_state["sa_temp_pw_notice"] = {
+                st.session_state[pw_key] = {
                     "username": target["username"],
                     "password": temp_pw,
                 }
@@ -354,90 +332,34 @@ def _render_user_management(user: dict) -> None:
             except (PermissionError, ValueError) as exc:
                 st.error(str(exc))
 
-    if target["role"] == "admin" and dist_ids:
-        st.markdown("#### Admin Jurisdiction Scope")
-        if target["is_active"]:
-            st.caption("Deactivating an admin automatically releases their open complaints back to Awaiting Assignment.")
-        cur_jurs = target.get("admin_jurisdictions") or []
-        cur_dist_ids = sorted({j["district_id"] for j in cur_jurs if j.get("district_id") in dist_ids})
-        cur_admin_dept_ids = sorted({j["department_id"] for j in cur_jurs if j.get("department_id") in dept_ids})
-
-        jcol1, jcol2 = st.columns(2)
-        with jcol1:
-            upd_admin_dists = st.multiselect(
-                "Assigned Districts",
-                options=dist_ids,
-                default=cur_dist_ids,
-                format_func=lambda did: dist_labels.get(did, str(did)),
-                key=f"sa_edit_admin_dists_{target_ver}",
-            )
-        with jcol2:
-            upd_admin_depts = st.multiselect(
-                "Department Restriction (optional)",
-                options=dept_ids,
-                default=cur_admin_dept_ids,
-                format_func=lambda did: dept_labels.get(did, str(did)),
-                key=f"sa_edit_admin_depts_{target_ver}",
-            )
-        if st.button("Update Admin Jurisdiction", key=f"sa_upd_admin_jur_btn_{target_ver}"):
-            try:
-                update_admin_jurisdiction(
-                    user,
-                    target_id,
-                    district_ids=list(upd_admin_dists),
-                    department_ids=list(upd_admin_depts) if upd_admin_depts else None,
+    if target["role"] == "employee" and user.get("role") == "admin":
+        all_depts = get_active_departments()
+        dept_opts = [d["id"] for d in all_depts]
+        dept_lbls = {d["id"]: d["name"] for d in all_depts}
+        if dept_opts:
+            cur_did = target.get("department_id")
+            idx = dept_opts.index(cur_did) if cur_did in dept_opts else 0
+            c_d1, c_d2 = st.columns([2, 1], vertical_alignment="bottom")
+            with c_d1:
+                upd_did = st.selectbox(
+                    "Department",
+                    options=dept_opts,
+                    index=idx,
+                    format_func=lambda did: dept_lbls[did],
+                    key=f"{key_prefix}_emp_dept_{target_ver}",
                 )
-                st.session_state["sa_user_flash"] = f"Updated jurisdiction for admin {target['username']}."
-                st.rerun()
-            except (PermissionError, ValueError) as exc:
-                st.error(str(exc))
+            with c_d2:
+                if st.button("Update Department", key=f"{key_prefix}_upd_emp_dept_{target_ver}"):
+                    try:
+                        set_user_department(user, target_id, upd_did)
+                        st.session_state[flash_key] = f"Updated department for {target['username']}."
+                        st.rerun()
+                    except (PermissionError, ValueError) as exc:
+                        st.error(str(exc))
 
-    elif target["role"] == "employee" and dist_ids:
-        st.markdown("#### Employee Jurisdiction Scope")
-        emp_dist_opts: list[int | None] = [None, *dist_ids]
-        cur_emp_did = target.get("district_id")
-        emp_dist_idx = emp_dist_opts.index(cur_emp_did) if cur_emp_did in emp_dist_opts else 0
-
-        ecol1, ecol2 = st.columns(2)
-        with ecol1:
-            upd_emp_did = st.selectbox(
-                "Assigned District",
-                options=emp_dist_opts,
-                index=emp_dist_idx,
-                format_func=lambda did: "Unscoped" if did is None else dist_labels.get(did, str(did)),
-                key=f"sa_edit_emp_dist_{target_ver}",
-            )
-        upd_emp_mid = None
-        emp_mandals = get_mandals(upd_emp_did) if upd_emp_did is not None else []
-        with ecol2:
-            if emp_mandals:
-                m_opts: list[int | None] = [None, *[m["id"] for m in emp_mandals]]
-                m_lbls = {None: "All Mandals in District", **{m["id"]: m["name"] for m in emp_mandals}}
-                cur_mid = target.get("mandal_id")
-                m_idx = m_opts.index(cur_mid) if cur_mid in m_opts else 0
-                upd_emp_mid = st.selectbox(
-                    "Assigned Mandal (optional)",
-                    options=m_opts,
-                    index=m_idx,
-                    format_func=lambda mid: m_lbls.get(mid, str(mid)),
-                    key=f"sa_edit_emp_mandal_{target_ver}",
-                )
-            else:
-                st.text_input(
-                    "Assigned Mandal (optional)",
-                    value="N/A (no mandal data loaded)",
-                    disabled=True,
-                    key=f"sa_edit_emp_mandal_na_{target_ver}",
-                )
-        if st.button("Update Employee Jurisdiction", key=f"sa_upd_emp_jur_btn_{target_ver}"):
-            try:
-                set_user_jurisdiction(user, target_id, upd_emp_did, upd_emp_mid)
-                st.session_state["sa_user_flash"] = f"Updated jurisdiction for employee {target['username']}."
-                st.rerun()
-            except (PermissionError, ValueError) as exc:
-                st.error(str(exc))
-
-    if target.get("spam_blocked_until") or target.get("confirmed_spam_count", 0) > 0:
+    if user.get("role") in ("super_admin", "state_head") and (
+        target.get("spam_blocked_until") or target.get("confirmed_spam_count", 0) > 0
+    ):
         st.markdown("#### Spam Block & Moderation Controls")
         st.warning(
             f"Confirmed spam count: {target.get('confirmed_spam_count', 0)} | "
@@ -445,22 +367,16 @@ def _render_user_management(user: dict) -> None:
         )
         lift_reason = st.text_input(
             "Reason for lifting spam block (required, min 5 chars)",
-            key=f"sa_lift_reason_{target_ver}",
+            key=f"{key_prefix}_lift_reason_{target_ver}",
             placeholder="e.g. Citizen verified genuine issue after warning",
         )
-        if st.button("Lift Spam Block", key=f"sa_lift_spam_btn_{target_ver}"):
+        if st.button("Lift Spam Block", key=f"{key_prefix}_lift_spam_btn_{target_ver}"):
             try:
                 lift_spam_block(user, target_id, lift_reason.strip())
-                st.session_state["sa_user_flash"] = f"Lifted spam block for {target['username']}."
+                st.session_state[flash_key] = f"Lifted spam block for {target['username']}."
                 st.rerun()
             except (PermissionError, ValueError) as exc:
                 st.error(str(exc))
-
-    mod_logs = get_moderation_audit_logs(user, limit=30)
-    if mod_logs:
-        st.markdown("---")
-        st.markdown("### Spam & Moderation Audit Log")
-        st.dataframe(pd.DataFrame(mod_logs), width="stretch", hide_index=True)
 
 
 def _render_department_management(user: dict) -> None:
@@ -570,8 +486,8 @@ def _render_department_management(user: dict) -> None:
             st.error(str(exc))
 
 
-def _render_sla_settings(user: dict) -> None:
-    """Super Admin SLA target hours configuration per department and priority."""
+def _render_sla_settings(user: dict, *, read_only: bool = False) -> None:
+    """SLA target hours view (editable only by State Head; read-only for District Super Admin)."""
     if "sa_sla_flash" in st.session_state:
         st.success(st.session_state.pop("sa_sla_flash"))
 
@@ -594,7 +510,9 @@ def _render_sla_settings(user: dict) -> None:
     ])
     st.dataframe(policy_df, width="stretch", hide_index=True)
 
-    if not depts:
+    if read_only or not depts:
+        if read_only:
+            st.caption("Read-only view. Statewide SLA targets are managed by the State Head.")
         return
 
     st.markdown("---")
@@ -645,8 +563,8 @@ def _render_sla_settings(user: dict) -> None:
                 st.error(str(exc))
 
 
-def _render_ml_models_tab(user: dict) -> None:
-    """Super Admin ML model registry: retrain without auto-activation & manually activate versions."""
+def _render_ml_models_tab(user: dict, *, read_only: bool = False) -> None:
+    """ML model registry (retrain/activate restricted to State Head; read-only for District Super Admin)."""
     if "sa_ml_flash" in st.session_state:
         st.success(st.session_state.pop("sa_ml_flash"))
 
@@ -656,7 +574,7 @@ def _render_ml_models_tab(user: dict) -> None:
         "new versioned artifact without auto-activating it. Activate a version only after checking metrics."
     )
 
-    if st.button("Retrain Candidate Model Version", key="sa_ml_retrain_btn", type="primary"):
+    if not read_only and st.button("Retrain Candidate Model Version", key="sa_ml_retrain_btn", type="primary"):
         with st.spinner("Training and evaluating candidate models..."):
             try:
                 meta = retrain_ml_models(user)
@@ -693,7 +611,7 @@ def _render_ml_models_tab(user: dict) -> None:
     st.dataframe(df_models, width="stretch", hide_index=True)
 
     inactive = [m for m in models if not m["is_active"]]
-    if inactive:
+    if not read_only and inactive:
         st.markdown("#### Activate a Model Version")
         sel_ver = st.selectbox(
             "Candidate Version",
@@ -707,15 +625,25 @@ def _render_ml_models_tab(user: dict) -> None:
                 st.rerun()
             except (PermissionError, ValueError, FileNotFoundError) as exc:
                 st.error(str(exc))
+    elif read_only:
+        st.caption("Read-only view. Model retraining and activation are restricted to the State Head.")
 
 
-def _render_priority_rules_tab(user: dict) -> None:
-    """Super Admin Priority Rules YAML editor (audit-logged), Aging Check, and Continuous Improvement Logs."""
+def _render_priority_rules_tab(user: dict, *, read_only: bool = False) -> None:
+    """Duration Priority Rules (`config/priority_rules.yaml`). Editable by State Head; read-only for District Super Admin."""
     if "sa_pr_flash" in st.session_state:
         st.success(st.session_state.pop("sa_pr_flash"))
 
     rules = load_priority_rules()
     st.markdown("### Duration-Aware Priority Rules (`config/priority_rules.yaml`)")
+    if read_only:
+        st.caption("Read-only view. Priority threshold edits are restricted to the State Head.")
+        st.json(rules)
+        audits = get_priority_rule_audit_logs(user, limit=25)
+        if audits:
+            st.markdown("#### Priority Rules Audit Log")
+            st.dataframe(pd.DataFrame(audits), width="stretch", hide_index=True)
+        return
     st.caption("Configure default duration thresholds, faster escalation overrides, and open-ticket aging. Every edit is audit-logged.")
 
     with st.form(key="sa_priority_rules_form"):
@@ -990,6 +918,32 @@ def _render_admin_oversight_tab(user: dict) -> None:
         st.caption("Need at least one active district and one active admin for district handoff.")
 
     st.markdown("---")
+    st.markdown("### Coverage Vacancies & Staff Gaps")
+    try:
+        vac = get_staff_vacancies(user)
+        v1, v2, v3 = st.columns(3)
+        v1.metric("Vacant Districts (No Super Admin)", len(vac.get("vacant_districts", [])))
+        v2.metric("Vacant Mandals (No Admin)", len(vac.get("vacant_mandals", [])))
+        v3.metric("Understaffed Villages", len(vac.get("understaffed_villages", [])))
+        if vac.get("vacant_districts"):
+            st.warning(
+                "Districts without active Super Admin: "
+                + ", ".join(v["district_name"] for v in vac["vacant_districts"][:10])
+            )
+        if vac.get("vacant_mandals"):
+            st.warning(
+                "Mandals without active Admin (up to 15): "
+                + ", ".join(f"{v['mandal_name']} ({v['district_name']})" for v in vac["vacant_mandals"][:15])
+            )
+    except Exception:
+        pass
+
+    sys_audits = get_audit_logs(user, limit=40)
+    if sys_audits:
+        st.markdown("#### Governance & Staff Lifecycle Audit Log")
+        st.dataframe(pd.DataFrame(sys_audits), width="stretch", hide_index=True)
+
+    st.markdown("---")
     st.markdown("### Filtered Audit Log (by Admin / District)")
 
     all_admins_all = [u for u in get_all_users(user) if u["role"] in ("admin", "super_admin")]
@@ -1092,6 +1046,32 @@ def _render_locations_tab(user: dict) -> None:
 
     dists = get_districts(active_only=True)
     if dists:
+        st.markdown("#### Register Urban Body Jurisdiction Unit")
+        ub_d_opts = [user["district_id"]] if (user.get("role") == "super_admin" and user.get("district_id")) else [d["id"] for d in dists]
+        ub_d_map = {d["id"]: d["name"] for d in dists}
+        ub_c1, ub_c2, ub_c3 = st.columns([1.5, 2, 1], vertical_alignment="bottom")
+        with ub_c1:
+            ub_dist = st.selectbox(
+                "District",
+                options=ub_d_opts,
+                format_func=lambda did: ub_d_map.get(did, str(did)),
+                key="sa_ub_dist",
+            )
+        with ub_c2:
+            ub_name = st.text_input(
+                "Urban Body Name",
+                key="sa_ub_name",
+                placeholder="e.g. Guntur Municipal Corporation",
+            )
+        with ub_c3:
+            if st.button("Add Urban Body", key="sa_ub_add_btn", width="stretch"):
+                try:
+                    created_ub = create_urban_body_unit(user, ub_dist, ub_name.strip())
+                    st.session_state["sa_loc_flash"] = f"Added Urban Body unit '{created_ub['name']}'."
+                    st.rerun()
+                except (PermissionError, ValueError) as exc:
+                    st.error(str(exc))
+
         st.markdown("#### District Self-Claim Policy (Default: Disabled)")
         d_map = {d["id"]: d for d in dists}
         scol1, scol2 = st.columns([2, 1], vertical_alignment="bottom")
@@ -1131,22 +1111,26 @@ def _render_locations_tab(user: dict) -> None:
 
 
 def render_super_admin_page(user: dict) -> None:
+    """District Super Admin Command Center: oversees mandals, cross-mandal assignments, overrides, soft-deletes & mandal admins."""
     from analytics.anomaly import detect_anomalies
     run_unassigned_escalation_check()
     detect_anomalies(notify=True)
 
     display_name = html.escape(str(user.get("full_name", user.get("username", ""))))
+    dist_lbl = html.escape(str(user.get("district") or "All Districts (Legacy Scope)"))
     render_html(
         f"""
         <div class="cgs-top-line"></div>
-        <h2 style="margin:0 0 4px;">Super Admin Control Panel</h2>
-        <p class="cgs-muted" style="margin:0 0 24px;">Logged in as <b>{display_name}</b></p>
+        <h2 style="margin:0 0 4px;">District Super Admin Control Panel</h2>
+        <p class="cgs-muted" style="margin:0 0 24px;">
+            Logged in as <b>{display_name}</b> &nbsp;|&nbsp; District Scope: <b>{dist_lbl}</b>
+        </p>
         """
     )
 
     unread_notifs = get_super_admin_notifications(user, unread_only=True, limit=15)
     if unread_notifs:
-        with st.expander(f"Unassigned Escalation & Oversight Alerts ({len(unread_notifs)} unread)", expanded=True):
+        with st.expander(f"Unassigned Escalation & Vacancy Alerts ({len(unread_notifs)} unread)", expanded=True):
             if st.button("Mark All Alerts Read", key="sa_mark_all_notifs_read"):
                 mark_all_notifications_read(user)
                 st.rerun()
@@ -1162,29 +1146,21 @@ def render_super_admin_page(user: dict) -> None:
     (
         tab_complaints,
         tab_oversight,
-        tab_forecast,
+        tab_admins,
         tab_review,
         tab_escalations,
         tab_perf,
-        tab_users,
-        tab_departments,
-        tab_locations,
-        tab_sla,
-        tab_prio_rules,
-        tab_ml,
+        tab_forecast,
+        tab_policies,
     ) = st.tabs([
-        "Complaints",
-        "Admin Oversight",
-        "Forecast and Predictions",
-        "Review Queue",
+        "District Complaints",
+        "Mandal Oversight & Vacancies",
+        "Mandal Admins",
+        "Review Queue & Moderation",
         "Escalations",
         "Performance",
-        "User Management",
-        "Departments",
-        "Locations",
-        "SLA Settings",
-        "Priority Rules",
-        "ML Models",
+        "Forecast and Predictions",
+        "Policies & ML (Read-Only)",
     ])
 
     with tab_complaints:
@@ -1193,11 +1169,16 @@ def render_super_admin_page(user: dict) -> None:
     with tab_oversight:
         _render_admin_oversight_tab(user)
 
-    with tab_forecast:
-        render_forecast_and_predictions_tab(user, key_prefix="sa")
+    with tab_admins:
+        _render_user_management(user, key_prefix="sa")
 
     with tab_review:
         render_review_queue_tab(user, key_prefix="sa")
+        mod_logs = get_moderation_audit_logs(user, limit=30)
+        if mod_logs:
+            st.markdown("---")
+            st.markdown("### Spam & Moderation Audit Log")
+            st.dataframe(pd.DataFrame(mod_logs), width="stretch", hide_index=True)
 
     with tab_escalations:
         render_escalations_tab(user, key_prefix="sa")
@@ -1205,20 +1186,44 @@ def render_super_admin_page(user: dict) -> None:
     with tab_perf:
         render_performance_tab(user)
 
-    with tab_users:
-        _render_user_management(user)
+    with tab_forecast:
+        render_forecast_and_predictions_tab(user, key_prefix="sa")
 
-    with tab_departments:
-        _render_department_management(user)
+    with tab_policies:
+        dists = get_districts(active_only=True)
+        target_dists = [d for d in dists if user.get("district_id") is None or d["id"] == user.get("district_id")]
+        if target_dists:
+            st.markdown("### District Urban Bodies & Self-Claim Policy")
+            d0 = target_dists[0]
+            ub_c1, ub_c2 = st.columns([2, 1], vertical_alignment="bottom")
+            with ub_c1:
+                ub_name = st.text_input(
+                    f"Register Urban Body in {d0['name']}",
+                    key="sa_ro_ub_name",
+                    placeholder="e.g. Guntur Municipal Corporation",
+                )
+            with ub_c2:
+                if st.button("Add Urban Body", key="sa_ro_ub_btn", width="stretch"):
+                    try:
+                        created_ub = create_urban_body_unit(user, d0["id"], ub_name.strip())
+                        st.success(f"Added Urban Body unit '{created_ub['name']}'.")
+                        st.rerun()
+                    except (PermissionError, ValueError) as exc:
+                        st.error(str(exc))
 
-    with tab_locations:
-        _render_locations_tab(user)
-
-    with tab_sla:
-        _render_sla_settings(user)
-
-    with tab_prio_rules:
-        _render_priority_rules_tab(user)
-
-    with tab_ml:
-        _render_ml_models_tab(user)
+            cur_sc = bool(d0.get("allow_self_claim"))
+            if st.button(
+                f"{'Disable' if cur_sc else 'Enable'} Employee Self-Claim in {d0['name']}",
+                key="sa_ro_sc_btn",
+            ):
+                try:
+                    set_district_self_claim(user, d0["id"], not cur_sc)
+                    st.rerun()
+                except (PermissionError, ValueError) as exc:
+                    st.error(str(exc))
+        st.markdown("---")
+        _render_sla_settings(user, read_only=True)
+        st.markdown("---")
+        _render_priority_rules_tab(user, read_only=True)
+        st.markdown("---")
+        _render_ml_models_tab(user, read_only=True)

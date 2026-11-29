@@ -113,7 +113,7 @@ class TestPhase6PublicReportsBackup(unittest.TestCase):
         cls.adm_guntur_verified = auth_mod.verify_user_email(cls.adm_guntur_verified, verified=True)
 
         cls.emp_guntur = auth_mod.create_user_account(
-            cls.sa, "p6_emp_secret_name", "Secret Officer Ravi", "Pass@1234", "employee",
+            cls.adm_guntur, "p6_emp_secret_name", "Secret Officer Ravi", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.cit = auth_mod.register(

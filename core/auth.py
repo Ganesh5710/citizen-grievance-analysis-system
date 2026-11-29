@@ -12,7 +12,7 @@ import sqlite3
 from core.config import get_env_int, get_env_str
 from core.database import get_connection
 from core.logging_setup import get_logger
-from core.permissions import VALID_ROLES, require
+from core.permissions import ALLOWED_CHILD_ROLE, ROLE_RANK, VALID_ROLES, require
 from core.security import (
     generate_temp_password,
     hash_password,
@@ -52,6 +52,9 @@ SELECT u.id,
        u.in_app_notifications,
        u.confirmed_spam_count,
        u.spam_blocked_until,
+       u.employee_id,
+       u.needs_jurisdiction,
+       u.mobile_verified,
        u.created_at
 FROM users u
 LEFT JOIN departments d ON d.id = u.department_id
@@ -154,7 +157,68 @@ def _row_to_user(row: sqlite3.Row) -> dict:
         "in_app_notifications": bool(row["in_app_notifications"]) if "in_app_notifications" in keys else True,
         "confirmed_spam_count": int(row["confirmed_spam_count"] or 0) if "confirmed_spam_count" in keys else 0,
         "spam_blocked_until":   row["spam_blocked_until"] if "spam_blocked_until" in keys else None,
+        "employee_id":          row["employee_id"] if "employee_id" in keys else "",
+        "needs_jurisdiction":   bool(row["needs_jurisdiction"]) if "needs_jurisdiction" in keys else False,
+        "mobile_verified":      bool(row["mobile_verified"]) if "mobile_verified" in keys else False,
+        "jurisdiction_unit_ids": [],
+        "jurisdiction_units":   [],
+        "town_village_ids":     [],
     }
+
+
+def _hydrate_user_in_conn(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    user = _row_to_user(row)
+    try:
+        j_rows = conn.execute(
+            """
+            SELECT ju.id, ju.unit_type, ju.name, ju.state_id, ju.district_id,
+                   ju.mandal_id, ju.town_village_id, uj.is_primary
+            FROM user_jurisdictions uj
+            JOIN jurisdiction_units ju ON ju.id = uj.jurisdiction_unit_id
+            WHERE uj.user_id = ? AND ju.is_active = 1
+            ORDER BY uj.is_primary DESC, ju.name ASC
+            """,
+            (int(user["id"]),),
+        ).fetchall()
+    except Exception:
+        j_rows = []
+    units = [dict(r) for r in j_rows]
+    user["jurisdiction_units"] = units
+    user["jurisdiction_unit_ids"] = [int(u["id"]) for u in units]
+    user["town_village_ids"] = [
+        int(u["town_village_id"]) for u in units if u.get("town_village_id") is not None
+    ]
+    return user
+
+
+def _write_audit_log(
+    conn: sqlite3.Connection,
+    actor: dict | None,
+    action: str,
+    target_type: str,
+    target_id: str = "",
+    old_value: str = "",
+    new_value: str = "",
+    reason: str = "",
+) -> None:
+    actor_id = actor.get("id") if isinstance(actor, dict) else None
+    actor_name = str(actor.get("username", "system")) if isinstance(actor, dict) else "system"
+    conn.execute(
+        """
+        INSERT INTO audit_logs
+            (actor_id, actor, action, target_type, target_id, old_value, new_value, reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (actor_id, actor_name, action, target_type, str(target_id), str(old_value), str(new_value), str(reason)),
+    )
+
+
+def _count_other_active_state_heads(conn: sqlite3.Connection, exclude_user_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM users "
+        "WHERE role = 'state_head' AND is_active = 1 AND id != ?",
+        (exclude_user_id,),
+    ).fetchone()[0]
 
 
 def _count_other_active_super_admins(conn: sqlite3.Connection, exclude_user_id: int) -> int:
@@ -163,6 +227,70 @@ def _count_other_active_super_admins(conn: sqlite3.Connection, exclude_user_id: 
         "WHERE role = 'super_admin' AND is_active = 1 AND id != ?",
         (exclude_user_id,),
     ).fetchone()[0]
+
+
+def _assert_actor_can_manage_target(
+    conn: sqlite3.Connection,
+    actor: dict,
+    target_role: str,
+    *,
+    target_district_id: int | None = None,
+    target_mandal_id: int | None = None,
+) -> None:
+    actor_role = actor.get("role", "")
+    allowed_child = ALLOWED_CHILD_ROLE.get(actor_role)
+    if allowed_child != target_role:
+        raise PermissionError(
+            f"Role '{actor_role}' can only manage '{allowed_child or 'none'}' accounts (got '{target_role}')."
+        )
+    if actor_role == "super_admin":
+        a_dist = actor.get("district_id")
+        if a_dist is not None and target_district_id is not None and int(target_district_id) != int(a_dist):
+            raise PermissionError("District Super Admin can only manage Admins inside their own district.")
+    elif actor_role == "admin":
+        a_dist = actor.get("district_id")
+        a_mandal = actor.get("mandal_id")
+        if a_dist is not None and target_district_id is not None and int(target_district_id) != int(a_dist):
+            raise PermissionError("Mandal Admin can only manage Employees inside their own district.")
+        if a_mandal is not None and target_mandal_id is not None and int(target_mandal_id) != int(a_mandal):
+            raise PermissionError("Mandal Admin can only manage Employees inside their own mandal.")
+
+
+def _find_next_active_supervisor_ids(
+    conn: sqlite3.Connection,
+    *,
+    district_id: int | None = None,
+    mandal_id: int | None = None,
+    min_role: str = "admin",
+) -> list[dict]:
+    """
+    Walk the upward fallback chain: admin (mandal) -> super_admin (district) -> state_head.
+    Skips vacant tiers cleanly and returns the first non-empty active tier.
+    """
+    chain = ["admin", "super_admin", "state_head"]
+    start_idx = chain.index(min_role) if min_role in chain else 0
+    for tier in chain[start_idx:]:
+        if tier == "admin" and mandal_id is not None:
+            rows = conn.execute(
+                "SELECT id, username, role, email FROM users WHERE role = 'admin' AND is_active = 1 AND mandal_id = ?",
+                (int(mandal_id),),
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+        elif tier == "super_admin" and district_id is not None:
+            rows = conn.execute(
+                "SELECT id, username, role, email FROM users WHERE role = 'super_admin' AND is_active = 1 AND district_id = ?",
+                (int(district_id),),
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+        elif tier == "state_head":
+            rows = conn.execute(
+                "SELECT id, username, role, email FROM users WHERE role = 'state_head' AND is_active = 1 ORDER BY id ASC"
+            ).fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+    return []
 
 
 def _validate_department_for_role(
@@ -334,7 +462,7 @@ def login(username: str, password: str, now: datetime | None = None) -> dict | N
             return None
 
         _clear_failed_attempts(conn, clean_username)
-        return _row_to_user(row)
+        return _hydrate_user_in_conn(conn, row)
 
 
 def change_own_password(user: dict | None, current_password: str, new_password: str) -> dict:
@@ -441,6 +569,79 @@ def verify_user_email(
 # ---------------------------------------------------------------------------
 
 
+def _bind_user_jurisdictions_in_conn(
+    conn: sqlite3.Connection,
+    user_id: int,
+    role: str,
+    *,
+    district_id: int | None = None,
+    mandal_id: int | None = None,
+    urban_body_unit_id: int | None = None,
+    town_village_ids: list[int] | None = None,
+    assigned_by: int | None = None,
+    now_str: str = "",
+) -> None:
+    """Sync `user_jurisdictions` cleanly according to the 5-tier unit model."""
+    from core.locations import ensure_jurisdiction_unit_in_conn
+
+    conn.execute("DELETE FROM user_jurisdictions WHERE user_id = ?", (int(user_id),))
+    ts = now_str or _fmt_dt(_utc_now())
+
+    if role == "super_admin" and district_id is not None:
+        ju_id = ensure_jurisdiction_unit_in_conn(conn, "district", district_id=int(district_id))
+        conn.execute(
+            "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+            "VALUES (?, ?, 1, ?, ?)",
+            (int(user_id), ju_id, assigned_by, ts),
+        )
+    elif role == "admin":
+        if urban_body_unit_id is not None:
+            ju = conn.execute(
+                "SELECT id, unit_type, district_id FROM jurisdiction_units WHERE id = ? AND is_active = 1",
+                (int(urban_body_unit_id),),
+            ).fetchone()
+            if ju is None or ju["unit_type"] not in ("urban_body", "mandal"):
+                raise ValueError("Selected urban body / mandal jurisdiction unit does not exist.")
+            if district_id is not None and ju["district_id"] != int(district_id):
+                raise ValueError("Jurisdiction unit does not belong to the selected district.")
+            conn.execute(
+                "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (int(user_id), int(ju["id"]), assigned_by, ts),
+            )
+        elif mandal_id is not None:
+            ju_id = ensure_jurisdiction_unit_in_conn(conn, "mandal", mandal_id=int(mandal_id))
+            conn.execute(
+                "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (int(user_id), ju_id, assigned_by, ts),
+            )
+        elif district_id is not None:
+            ju_id = ensure_jurisdiction_unit_in_conn(conn, "district", district_id=int(district_id))
+            conn.execute(
+                "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (int(user_id), ju_id, assigned_by, ts),
+            )
+    elif role == "employee":
+        clean_tvs = list(dict.fromkeys([int(tv) for tv in (town_village_ids or []) if tv is not None]))
+        if clean_tvs:
+            for idx, tv_id in enumerate(clean_tvs):
+                ju_id = ensure_jurisdiction_unit_in_conn(conn, "town_village", town_village_id=tv_id)
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (int(user_id), ju_id, 1 if idx == 0 else 0, assigned_by, ts),
+                )
+        elif mandal_id is not None:
+            ju_id = ensure_jurisdiction_unit_in_conn(conn, "mandal", mandal_id=int(mandal_id))
+            conn.execute(
+                "INSERT OR IGNORE INTO user_jurisdictions (user_id, jurisdiction_unit_id, is_primary, assigned_by, created_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (int(user_id), ju_id, assigned_by, ts),
+            )
+
+
 def create_user_account(
     actor: dict | None,
     username: str,
@@ -454,8 +655,17 @@ def create_user_account(
     department_ids: list[int] | None = None,
     phone: str = "",
     email: str = "",
+    *,
+    employee_id: str = "",
+    urban_body_unit_id: int | None = None,
+    town_village_ids: list[int] | None = None,
 ) -> dict:
-    """Create a user with any valid role. Employees require department_id. super_admin only."""
+    """
+    Create a subordinate staff account strictly one tier below actor's role and within actor's jurisdiction:
+      - state_head  -> super_admin (district)
+      - super_admin -> admin (mandal or urban_body inside actor's district)
+      - admin       -> employee (towns/villages + department inside actor's mandal)
+    """
     require(actor, "manage_users")
 
     if role not in VALID_ROLES:
@@ -465,12 +675,18 @@ def create_user_account(
 
     clean_username, clean_full_name = _validate_registration_inputs(username, full_name, password)
     clean_phone, clean_email = _validate_contact_fields(phone, email)
+    clean_emp_id = sanitize_text(employee_id or "", max_length=40, field_name="Employee ID")
     pw_hash, salt = hash_password(password)
 
     all_dist_ids = list(dict.fromkeys([int(d) for d in (district_ids or []) if d is not None]))
     if district_id is not None and int(district_id) not in all_dist_ids:
         all_dist_ids.insert(0, int(district_id))
-    primary_dist_id = all_dist_ids[0] if all_dist_ids else None
+    primary_dist_id = all_dist_ids[0] if all_dist_ids else (
+        int(actor["district_id"]) if actor and actor.get("district_id") is not None and actor.get("role") in ("super_admin", "admin") else None
+    )
+    eff_mandal_id = int(mandal_id) if mandal_id is not None else (
+        int(actor["mandal_id"]) if actor and actor.get("mandal_id") is not None and actor.get("role") == "admin" else None
+    )
 
     try:
         with closing(get_connection()) as conn, conn:
@@ -478,19 +694,32 @@ def create_user_account(
             for did in all_dist_ids:
                 if conn.execute("SELECT 1 FROM districts WHERE id = ?", (did,)).fetchone() is None:
                     raise ValueError(f"District with id {did} does not exist.")
-            if mandal_id is not None:
-                m_row = conn.execute("SELECT id, district_id FROM mandals WHERE id = ?", (int(mandal_id),)).fetchone()
+            if eff_mandal_id is not None:
+                m_row = conn.execute("SELECT id, district_id FROM mandals WHERE id = ?", (eff_mandal_id,)).fetchone()
                 if m_row is None:
                     raise ValueError("Selected mandal does not exist.")
                 if primary_dist_id is None:
-                    primary_dist_id = m_row["district_id"]
+                    primary_dist_id = int(m_row["district_id"])
+                elif int(m_row["district_id"]) != int(primary_dist_id):
+                    raise ValueError("Selected mandal does not belong to the selected district.")
+                if primary_dist_id not in all_dist_ids:
+                    all_dist_ids.insert(0, int(primary_dist_id))
+
+            _assert_actor_can_manage_target(
+                conn,
+                actor,
+                role,
+                target_district_id=primary_dist_id,
+                target_mandal_id=eff_mandal_id,
+            )
 
             cursor = conn.execute(
                 """
                 INSERT INTO users
                     (username, full_name, password_hash, salt, role, department_id,
-                     district_id, mandal_id, is_active, must_change_password, phone, email, email_notifications)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 1)
+                     district_id, mandal_id, is_active, must_change_password, phone, email,
+                     email_notifications, employee_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 1, ?)
                 """,
                 (
                     clean_username,
@@ -500,18 +729,20 @@ def create_user_account(
                     role,
                     resolved_dept_id,
                     primary_dist_id,
-                    int(mandal_id) if mandal_id is not None else None,
+                    eff_mandal_id,
                     clean_phone,
                     clean_email,
+                    clean_emp_id,
                 ),
             )
-            user_id = cursor.lastrowid
+            user_id = int(cursor.lastrowid)
 
-            if role == "admin" and all_dist_ids:
+            if role == "admin" and (all_dist_ids or primary_dist_id is not None):
+                dists_for_aj = all_dist_ids or [int(primary_dist_id)]
                 depts_scope = list(dict.fromkeys([int(x) for x in (department_ids or []) if x is not None]))
                 if not depts_scope and department_id is not None:
                     depts_scope = [int(department_id)]
-                for did in all_dist_ids:
+                for did in dists_for_aj:
                     if depts_scope:
                         for dep in depts_scope:
                             conn.execute(
@@ -526,11 +757,30 @@ def create_user_account(
                             (user_id, did),
                         )
 
+            _bind_user_jurisdictions_in_conn(
+                conn,
+                user_id,
+                role,
+                district_id=primary_dist_id,
+                mandal_id=eff_mandal_id,
+                urban_body_unit_id=urban_body_unit_id,
+                town_village_ids=town_village_ids,
+                assigned_by=actor.get("id"),
+            )
+            _write_audit_log(
+                conn,
+                actor,
+                "STAFF_CREATED",
+                "user",
+                target_id=str(user_id),
+                old_value="",
+                new_value=f"role={role},dist={primary_dist_id},mandal={eff_mandal_id}",
+                reason=f"Created by {actor.get('username', '')}",
+            )
             row = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_id,)).fetchone()
+            return _hydrate_user_in_conn(conn, row)
     except sqlite3.IntegrityError:
         raise ValueError(f"Username '{clean_username}' is already taken.")
-
-    return _row_to_user(row)
 
 
 def create_staff_account(
@@ -545,11 +795,33 @@ def create_staff_account(
     return create_user_account(actor, username, full_name, password, role, department_id=department_id)
 
 
+def _insert_staff_notification_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    user_id: int,
+    target_role: str,
+    title: str,
+    message: str,
+    event_type: str = "staff_vacancy",
+    now_str: str = "",
+) -> None:
+    ts = now_str or _fmt_dt(_utc_now())
+    conn.execute(
+        """
+        INSERT INTO notifications
+            (user_id, target_role, type, channel, status, title, body, message, is_read, created_at)
+        VALUES (?, ?, ?, 'in_app', 'sent', ?, ?, ?, 0, ?)
+        """,
+        (int(user_id), target_role, event_type, title, message, message, ts),
+    )
+
+
 def set_user_active(actor: dict | None, target_user_id: int, is_active: bool) -> dict:
     """
-    Soft-deactivate or reactivate a user account (super_admin only).
-    When deactivating an admin, returns their open complaints back to
-    'Awaiting Assignment' while preserving full audit history.
+    Soft-deactivate or reactivate a subordinate account strictly one tier below actor.
+    Nobody may deactivate themselves or the last active state_head.
+    Deactivating an employee/admin returns open work to 'Awaiting Assignment', cascades
+    vacancy alerts upward (employee -> admin -> super_admin -> state_head), and writes audit logs.
     """
     require(actor, "manage_users")
     now_str = _fmt_dt(_utc_now())
@@ -559,19 +831,104 @@ def set_user_active(actor: dict | None, target_user_id: int, is_active: bool) ->
         if target is None:
             raise ValueError(f"User with id {target_user_id} not found.")
 
-        if not is_active:
-            if target["id"] == actor.get("id"):
-                raise ValueError("You cannot deactivate your own account.")
-            if target["role"] == "super_admin" and target["is_active"]:
-                if _count_other_active_super_admins(conn, target["id"]) == 0:
-                    raise ValueError("Cannot deactivate the last remaining active Super Admin.")
+        if target["id"] == actor.get("id"):
+            raise ValueError("You cannot deactivate or modify your own active status.")
 
+        if target["role"] == "state_head" and not is_active and target["is_active"]:
+            if _count_other_active_state_heads(conn, target["id"]) == 0:
+                raise ValueError("Cannot deactivate the last remaining active State Head.")
+
+        # Enforce 1-tier downward rule & actor jurisdiction scope
+        if target["role"] != "user":
+            _assert_actor_can_manage_target(
+                conn,
+                actor,
+                target["role"],
+                target_district_id=target["district_id"],
+                target_mandal_id=target["mandal_id"],
+            )
+        elif actor.get("role") != "state_head":
+            raise PermissionError("Only State Head may suspend/reactivate citizen accounts directly.")
+
+        old_state = "active" if target["is_active"] else "inactive"
+        new_state = "active" if is_active else "inactive"
         conn.execute(
             "UPDATE users SET is_active = ? WHERE id = ?",
             (1 if is_active else 0, target_user_id),
         )
+        _write_audit_log(
+            conn,
+            actor,
+            "USER_ACTIVE_CHANGED",
+            "user",
+            target_id=str(target_user_id),
+            old_value=old_state,
+            new_value=new_state,
+            reason=f"{target['role']} '{target['username']}' set {new_state} by {actor.get('username', '')}",
+        )
 
-        if not is_active and target["role"] == "admin":
+        if not is_active and target["role"] == "employee":
+            open_emp_rows = conn.execute(
+                """
+                SELECT id, status, district_id, mandal_id
+                FROM complaints
+                WHERE is_deleted = 0
+                  AND assigned_to = ?
+                  AND status NOT IN ('Resolved', 'Closed')
+                """,
+                (target_user_id,),
+            ).fetchall()
+            for cr in open_emp_rows:
+                old_st = cr["status"]
+                conn.execute(
+                    """
+                    UPDATE complaints
+                    SET status = 'Awaiting Assignment',
+                        assigned_to = NULL,
+                        assigned_at = NULL,
+                        accepted_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_str, cr["id"]),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO complaint_updates
+                        (complaint_id, employee_id, actor_label, field_name,
+                         old_status, new_status, old_value, new_value, source, remark, created_at)
+                    VALUES (?, ?, ?, 'status', ?, 'Awaiting Assignment', ?, 'Awaiting Assignment', 'staff_update', ?, ?)
+                    """,
+                    (
+                        cr["id"],
+                        actor["id"],
+                        actor.get("username", ""),
+                        old_st,
+                        old_st,
+                        f"Employee '{target['username']}' deactivated — returned to Awaiting Assignment",
+                        now_str,
+                    ),
+                )
+            supervisors = _find_next_active_supervisor_ids(
+                conn,
+                district_id=target["district_id"],
+                mandal_id=target["mandal_id"],
+                min_role="admin",
+            )
+            for sup in supervisors:
+                _insert_staff_notification_in_conn(
+                    conn,
+                    user_id=sup["id"],
+                    target_role=sup["role"],
+                    title=f"Employee Deactivated & Vacancy Alert: {target['full_name']}",
+                    message=(
+                        f"Employee '{target['username']}' deactivated. "
+                        f"{len(open_emp_rows)} open task(s) returned to Awaiting Assignment."
+                    ),
+                    now_str=now_str,
+                )
+
+        elif not is_active and target["role"] == "admin":
             j_rows = conn.execute(
                 "SELECT district_id, department_id FROM admin_jurisdictions WHERE user_id = ?",
                 (target_user_id,),
@@ -581,7 +938,21 @@ def set_user_active(actor: dict | None, target_user_id: int, is_active: bool) ->
                 admin_dist_ids.append(target["district_id"])
 
             open_rows = []
-            if admin_dist_ids:
+            if target["mandal_id"] is not None:
+                open_rows = conn.execute(
+                    """
+                    SELECT id, status, assigned_to, assigned_by, district_id
+                    FROM complaints
+                    WHERE is_deleted = 0
+                      AND status NOT IN ('Resolved', 'Closed')
+                      AND (
+                            assigned_by = ?
+                            OR (mandal_id = ? AND status IN ('Assigned', 'In Progress', 'Reopened'))
+                      )
+                    """,
+                    (target_user_id, int(target["mandal_id"])),
+                ).fetchall()
+            elif admin_dist_ids:
                 placeholders = ",".join("?" for _ in admin_dist_ids)
                 open_rows = conn.execute(
                     f"""
@@ -640,10 +1011,41 @@ def set_user_active(actor: dict | None, target_user_id: int, is_active: bool) ->
                         now_str,
                     ),
                 )
+            supervisors = _find_next_active_supervisor_ids(
+                conn,
+                district_id=target["district_id"],
+                min_role="super_admin",
+            )
+            for sup in supervisors:
+                _insert_staff_notification_in_conn(
+                    conn,
+                    user_id=sup["id"],
+                    target_role=sup["role"],
+                    title=f"Mandal Admin Vacancy Alert: {target['full_name']}",
+                    message=(
+                        f"Mandal Admin '{target['username']}' deactivated. "
+                        f"{len(open_rows)} complaint(s) returned to Awaiting Assignment."
+                    ),
+                    now_str=now_str,
+                )
+
+        elif not is_active and target["role"] == "super_admin":
+            supervisors = _find_next_active_supervisor_ids(conn, min_role="state_head")
+            for sup in supervisors:
+                _insert_staff_notification_in_conn(
+                    conn,
+                    user_id=sup["id"],
+                    target_role=sup["role"],
+                    title=f"District Super Admin Vacancy Alert: {target['full_name']}",
+                    message=(
+                        f"District Super Admin '{target['username']}' (district_id={target['district_id']}) "
+                        "has been deactivated. Invite a replacement District Super Admin."
+                    ),
+                    now_str=now_str,
+                )
 
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (target_user_id,)).fetchone()
-
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def change_user_role(
@@ -652,7 +1054,10 @@ def change_user_role(
     new_role: str,
     department_id: int | None = None,
 ) -> dict:
-    """Change a user's role (super_admin only), protecting self and last super_admin."""
+    """
+    Change a user's role strictly respecting 5-tier downward authority,
+    protecting self and the last active State Head.
+    """
     require(actor, "manage_users")
 
     if new_role not in VALID_ROLES:
@@ -665,16 +1070,28 @@ def change_user_role(
         if target is None:
             raise ValueError(f"User with id {target_user_id} not found.")
 
-        if target["id"] == actor.get("id") and new_role != "super_admin":
-            raise ValueError("You cannot demote your own Super Admin account.")
+        if target["id"] == actor.get("id"):
+            raise ValueError("You cannot demote or change your own account role.")
 
         if (
-            target["role"] == "super_admin"
+            target["role"] == "state_head"
             and target["is_active"]
-            and new_role != "super_admin"
-            and _count_other_active_super_admins(conn, target["id"]) == 0
+            and new_role != "state_head"
+            and _count_other_active_state_heads(conn, target["id"]) == 0
         ):
-            raise ValueError("Cannot demote the last remaining active Super Admin.")
+            raise ValueError("Cannot demote the last remaining active State Head.")
+
+        actor_rank = ROLE_RANK.get(actor.get("role", ""), 0)
+        if ROLE_RANK.get(target["role"], 0) >= actor_rank or ROLE_RANK.get(new_role, 0) >= actor_rank:
+            raise PermissionError("You can only manage accounts strictly below your own role tier.")
+
+        _assert_actor_can_manage_target(
+            conn,
+            actor,
+            new_role,
+            target_district_id=target["district_id"],
+            target_mandal_id=target["mandal_id"],
+        )
 
         effective_dept_id = department_id if department_id is not None else target["department_id"]
         resolved_dept_id = _validate_department_for_role(conn, new_role, effective_dept_id)
@@ -683,41 +1100,79 @@ def change_user_role(
             "UPDATE users SET role = ?, department_id = ? WHERE id = ?",
             (new_role, resolved_dept_id, target_user_id),
         )
+        _write_audit_log(
+            conn,
+            actor,
+            "ROLE_CHANGED",
+            "user",
+            target_id=str(target_user_id),
+            old_value=target["role"],
+            new_value=new_role,
+            reason=f"Role updated by {actor.get('username', '')}",
+        )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (target_user_id,)).fetchone()
-
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def set_user_department(actor: dict | None, target_user_id: int, department_id: int | None) -> dict:
-    """Assign or update an employee's department (super_admin only)."""
+    """Assign or update a subordinate employee's department within actor's jurisdiction."""
     require(actor, "manage_users")
 
     with closing(get_connection()) as conn, conn:
         target = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
         if target is None:
             raise ValueError(f"User with id {target_user_id} not found.")
+        _assert_actor_can_manage_target(
+            conn,
+            actor,
+            target["role"],
+            target_district_id=target["district_id"],
+            target_mandal_id=target["mandal_id"],
+        )
 
         resolved_dept_id = _validate_department_for_role(conn, target["role"], department_id)
         conn.execute(
             "UPDATE users SET department_id = ? WHERE id = ?",
             (resolved_dept_id, target_user_id),
         )
+        _write_audit_log(
+            conn,
+            actor,
+            "USER_DEPT_UPDATED",
+            "user",
+            target_id=str(target_user_id),
+            old_value=str(target["department_id"]),
+            new_value=str(resolved_dept_id),
+            reason="Department updated",
+        )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (target_user_id,)).fetchone()
-
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def reset_user_password(actor: dict | None, target_user_id: int) -> str:
-    """Generate a temporary password and require change on next login (super_admin only)."""
+    """Generate a temporary password for a direct subordinate (1 tier down within scope)."""
     require(actor, "manage_users")
 
     temp_password = generate_temp_password(12)
     pw_hash, salt = hash_password(temp_password)
 
     with closing(get_connection()) as conn, conn:
-        target = conn.execute("SELECT id, username FROM users WHERE id = ?", (target_user_id,)).fetchone()
+        target = conn.execute(
+            "SELECT id, username, role, district_id, mandal_id FROM users WHERE id = ?",
+            (target_user_id,),
+        ).fetchone()
         if target is None:
             raise ValueError(f"User with id {target_user_id} not found.")
+        if target["role"] != "user":
+            _assert_actor_can_manage_target(
+                conn,
+                actor,
+                target["role"],
+                target_district_id=target["district_id"],
+                target_mandal_id=target["mandal_id"],
+            )
+        elif actor.get("role") != "state_head":
+            raise PermissionError("Only State Head may force password reset for citizen accounts.")
 
         conn.execute(
             "UPDATE users SET password_hash = ?, salt = ?, must_change_password = 1, "
@@ -725,6 +1180,16 @@ def reset_user_password(actor: dict | None, target_user_id: int) -> str:
             (pw_hash, salt, target_user_id),
         )
         conn.execute("DELETE FROM login_attempts WHERE username = ?", (target["username"],))
+        _write_audit_log(
+            conn,
+            actor,
+            "FORCE_PASSWORD_RESET",
+            "user",
+            target_id=str(target_user_id),
+            old_value="",
+            new_value="must_change_password=1",
+            reason=f"Temporary password issued by {actor.get('username', '')}",
+        )
 
     return temp_password
 
@@ -807,12 +1272,13 @@ def update_admin_jurisdiction(
     clean_depts = list(dict.fromkeys([int(x) for x in (department_ids or []) if x is not None]))
 
     with closing(get_connection()) as conn, conn:
-        target = conn.execute("SELECT id, role FROM users WHERE id = ?", (int(admin_user_id),)).fetchone()
+        target = conn.execute("SELECT id, role, district_id, mandal_id FROM users WHERE id = ?", (int(admin_user_id),)).fetchone()
         if target is None or target["role"] != "admin":
             raise ValueError("Target account must be an Admin user.")
         for did in clean_dists:
             if conn.execute("SELECT 1 FROM districts WHERE id = ?", (did,)).fetchone() is None:
                 raise ValueError(f"District {did} does not exist.")
+            _assert_actor_can_manage_target(conn, actor, "admin", target_district_id=did)
 
         conn.execute("UPDATE users SET district_id = ? WHERE id = ?", (clean_dists[0], int(admin_user_id)))
         conn.execute("DELETE FROM admin_jurisdictions WHERE user_id = ?", (int(admin_user_id),))
@@ -831,7 +1297,7 @@ def update_admin_jurisdiction(
                     (int(admin_user_id), did),
                 )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (int(admin_user_id),)).fetchone()
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def set_user_jurisdiction(
@@ -839,13 +1305,26 @@ def set_user_jurisdiction(
     target_user_id: int,
     district_id: int | None,
     mandal_id: int | None = None,
+    *,
+    town_village_ids: list[int] | None = None,
+    urban_body_unit_id: int | None = None,
 ) -> dict:
-    """Set district/mandal jurisdiction for an employee or admin (super_admin only)."""
+    """Set district/mandal/village jurisdiction for a subordinate account within actor's scope."""
     require(actor, "manage_users")
     with closing(get_connection()) as conn, conn:
-        target = conn.execute("SELECT id, role FROM users WHERE id = ?", (int(target_user_id),)).fetchone()
+        target = conn.execute("SELECT id, role, district_id, mandal_id FROM users WHERE id = ?", (int(target_user_id),)).fetchone()
         if target is None:
             raise ValueError("User not found.")
+        eff_dist = int(district_id) if district_id is not None else target["district_id"]
+        eff_mandal = int(mandal_id) if mandal_id is not None else None
+        if target["role"] != "user":
+            _assert_actor_can_manage_target(
+                conn,
+                actor,
+                target["role"],
+                target_district_id=eff_dist,
+                target_mandal_id=eff_mandal,
+            )
         if district_id is not None:
             if conn.execute("SELECT 1 FROM districts WHERE id = ?", (int(district_id),)).fetchone() is None:
                 raise ValueError("Selected district does not exist.")
@@ -853,7 +1332,7 @@ def set_user_jurisdiction(
             if conn.execute("SELECT 1 FROM mandals WHERE id = ?", (int(mandal_id),)).fetchone() is None:
                 raise ValueError("Selected mandal does not exist.")
         conn.execute(
-            "UPDATE users SET district_id = ?, mandal_id = ? WHERE id = ?",
+            "UPDATE users SET district_id = ?, mandal_id = ?, needs_jurisdiction = 0 WHERE id = ?",
             (int(district_id) if district_id is not None else None, int(mandal_id) if mandal_id is not None else None, int(target_user_id)),
         )
         if target["role"] == "admin" and district_id is not None:
@@ -862,8 +1341,28 @@ def set_user_jurisdiction(
                 "INSERT OR IGNORE INTO admin_jurisdictions (user_id, district_id, department_id) VALUES (?, ?, NULL)",
                 (int(target_user_id), int(district_id)),
             )
+        _bind_user_jurisdictions_in_conn(
+            conn,
+            int(target_user_id),
+            target["role"],
+            district_id=int(district_id) if district_id is not None else None,
+            mandal_id=int(mandal_id) if mandal_id is not None else None,
+            urban_body_unit_id=urban_body_unit_id,
+            town_village_ids=town_village_ids,
+            assigned_by=actor.get("id"),
+        )
+        _write_audit_log(
+            conn,
+            actor,
+            "JURISDICTION_UPDATED",
+            "user",
+            target_id=str(target_user_id),
+            old_value=f"dist={target['district_id']},mandal={target['mandal_id']}",
+            new_value=f"dist={district_id},mandal={mandal_id},villages={len(town_village_ids or [])}",
+            reason="Jurisdiction updated",
+        )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (int(target_user_id),)).fetchone()
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def reassign_district_to_admin(
@@ -907,11 +1406,41 @@ def reassign_district_to_admin(
 
 
 def get_all_users(actor: dict | None) -> list[dict]:
-    """Return list of all users (super_admin only, no password fields)."""
+    """
+    Return accounts visible within actor's tier and jurisdiction (no password fields):
+      - state_head: all accounts statewide
+      - super_admin: admin & employee accounts inside actor's district
+      - admin: employee accounts inside actor's mandal (or district if mandal unset)
+    """
     require(actor, "manage_users")
+    role = actor.get("role")
+    clauses = ["1=1"]
+    params: list = []
+
+    if role == "super_admin":
+        a_dist = actor.get("district_id")
+        if a_dist is not None:
+            clauses.append("u.role IN ('admin', 'employee') AND u.district_id = ?")
+            params.append(int(a_dist))
+        else:
+            clauses.append("u.role IN ('admin', 'employee')")
+    elif role == "admin":
+        a_mandal = actor.get("mandal_id")
+        a_dist = actor.get("district_id")
+        if a_mandal is not None:
+            clauses.append("u.role = 'employee' AND u.mandal_id = ?")
+            params.append(int(a_mandal))
+        elif a_dist is not None:
+            clauses.append("u.role = 'employee' AND u.district_id = ?")
+            params.append(int(a_dist))
+        else:
+            clauses.append("u.role = 'employee'")
 
     with closing(get_connection()) as conn:
-        rows = conn.execute(_USER_SELECT + " ORDER BY u.id").fetchall()
+        rows = conn.execute(
+            _USER_SELECT + f" WHERE {' AND '.join(clauses)} ORDER BY u.id",
+            tuple(params),
+        ).fetchall()
         j_rows = conn.execute(
             """
             SELECT aj.user_id, dist.name AS district_name, dep.name AS department_name
@@ -920,11 +1449,24 @@ def get_all_users(actor: dict | None) -> list[dict]:
             LEFT JOIN departments dep ON dep.id = aj.department_id
             """
         ).fetchall()
+        uj_rows = conn.execute(
+            """
+            SELECT uj.user_id, ju.id AS unit_id, ju.unit_type, ju.name AS unit_name,
+                   ju.town_village_id
+            FROM user_jurisdictions uj
+            JOIN jurisdiction_units ju ON ju.id = uj.jurisdiction_unit_id
+            WHERE ju.is_active = 1
+            """
+        ).fetchall()
 
     j_map: dict[int, list[str]] = {}
     for jr in j_rows:
         lbl = jr["district_name"] + (f" ({jr['department_name']})" if jr["department_name"] else "")
         j_map.setdefault(jr["user_id"], []).append(lbl)
+
+    uj_map: dict[int, list[dict]] = {}
+    for ur in uj_rows:
+        uj_map.setdefault(ur["user_id"], []).append(dict(ur))
 
     return [
         {
@@ -938,6 +1480,12 @@ def get_all_users(actor: dict | None) -> list[dict]:
             "district":             row["district_name"],
             "mandal_id":            row["mandal_id"],
             "mandal":               row["mandal_name"],
+            "employee_id":          row["employee_id"] if "employee_id" in row.keys() else "",
+            "needs_jurisdiction":   bool(row["needs_jurisdiction"]) if "needs_jurisdiction" in row.keys() else False,
+            "mobile_verified":      bool(row["mobile_verified"]) if "mobile_verified" in row.keys() else False,
+            "jurisdiction_units":   uj_map.get(row["id"], []),
+            "jurisdiction_unit_ids": [int(u["unit_id"]) for u in uj_map.get(row["id"], [])],
+            "town_village_ids":     [int(u["town_village_id"]) for u in uj_map.get(row["id"], []) if u.get("town_village_id") is not None],
             "jurisdictions":        ", ".join(j_map.get(row["id"], [])),
             "is_active":            bool(row["is_active"]),
             "must_change_password": bool(row["must_change_password"]),
@@ -1424,4 +1972,270 @@ def redeem_invite_token(
         )
         _clear_failed_attempts(conn, target_username)
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (row["user_id"],)).fetchone()
-    return _row_to_user(updated)
+        _write_audit_log(
+            conn,
+            {"id": row["user_id"], "username": target_username},
+            "INVITE_REDEEMED",
+            "user",
+            target_id=str(row["user_id"]),
+            old_value="pending_invite",
+            new_value=f"active:{row['role']}",
+            reason="One-time setup link redeemed",
+        )
+        return _hydrate_user_in_conn(conn, updated)
+
+
+def invite_staff_member(
+    actor: dict | None,
+    *,
+    email: str,
+    full_name: str,
+    phone: str = "",
+    employee_id: str = "",
+    role: str | None = None,
+    department_id: int | None = None,
+    district_id: int | None = None,
+    mandal_id: int | None = None,
+    urban_body_unit_id: int | None = None,
+    town_village_ids: list[int] | None = None,
+    username: str | None = None,
+    ttl_hours: int = 48,
+    base_url: str | None = None,
+    smtp_sender=None,
+) -> dict:
+    """
+    Phase 1 hierarchical staff invitation workflow (strictly 1 tier down, within actor's jurisdiction):
+      - state_head  -> invites super_admin (requires district_id)
+      - super_admin -> invites admin (inside actor's district; mandal_id OR urban_body_unit_id)
+      - admin       -> invites employee (inside actor's mandal; requires department_id + 1+ town/village if available)
+    Optional CGS_STAFF_EMAIL_DOMAINS comma-separated domain allowlist is enforced when set.
+    """
+    require(actor, "manage_users")
+    actor_role = actor.get("role", "")
+    expected_child = ALLOWED_CHILD_ROLE.get(actor_role)
+    if not expected_child:
+        raise PermissionError("Your role cannot invite subordinate staff accounts.")
+    target_role = role or expected_child
+    if target_role != expected_child:
+        raise PermissionError(
+            f"Role '{actor_role}' can only invite '{expected_child}', never '{target_role}'."
+        )
+
+    clean_phone, clean_email = _validate_contact_fields(phone, email)
+    clean_email = clean_email.lower()
+    if not clean_email or not _EMAIL_RE.match(clean_email):
+        raise ValueError("A valid official email address is required.")
+
+    allowed_domains = [
+        d.strip().lower().lstrip("@")
+        for d in get_env_str("CGS_STAFF_EMAIL_DOMAINS", "").split(",")
+        if d.strip()
+    ]
+    if allowed_domains:
+        domain = clean_email.split("@", 1)[1].lower()
+        if domain not in allowed_domains:
+            raise ValueError(
+                f"Official email domain '@{domain}' is not in allowed domains: {', '.join(allowed_domains)}."
+            )
+
+    clean_emp_id = sanitize_text(employee_id or "", max_length=40, field_name="Employee ID")
+
+    eff_dist_id = int(district_id) if district_id is not None else (
+        int(actor["district_id"]) if actor.get("district_id") is not None and actor_role in ("super_admin", "admin") else None
+    )
+    eff_mandal_id = int(mandal_id) if mandal_id is not None else (
+        int(actor["mandal_id"]) if actor.get("mandal_id") is not None and actor_role == "admin" else None
+    )
+    clean_tvs = list(dict.fromkeys([int(tv) for tv in (town_village_ids or []) if tv is not None]))
+
+    with closing(get_connection()) as conn:
+        _assert_actor_can_manage_target(
+            conn,
+            actor,
+            target_role,
+            target_district_id=eff_dist_id,
+            target_mandal_id=eff_mandal_id,
+        )
+        if target_role == "super_admin":
+            if eff_dist_id is None or conn.execute("SELECT 1 FROM districts WHERE id = ?", (eff_dist_id,)).fetchone() is None:
+                raise ValueError("A valid district is required when inviting a District Super Admin.")
+        elif target_role == "admin":
+            if eff_dist_id is None:
+                raise ValueError("A valid district is required for Mandal / Urban Admin.")
+            if urban_body_unit_id is not None:
+                ju = conn.execute(
+                    "SELECT id, district_id, mandal_id, unit_type FROM jurisdiction_units WHERE id = ? AND is_active = 1",
+                    (int(urban_body_unit_id),),
+                ).fetchone()
+                if ju is None or ju["unit_type"] not in ("urban_body", "mandal") or int(ju["district_id"]) != int(eff_dist_id):
+                    raise ValueError("Selected Urban Body / Mandal unit is outside your district.")
+            elif eff_mandal_id is not None:
+                m_row = conn.execute("SELECT district_id FROM mandals WHERE id = ?", (eff_mandal_id,)).fetchone()
+                if m_row is None or int(m_row["district_id"]) != int(eff_dist_id):
+                    raise ValueError("Selected mandal does not belong to your district.")
+            else:
+                raise ValueError("Select a Mandal or Urban Body unit for the Admin account.")
+        elif target_role == "employee":
+            _validate_department_for_role(conn, "employee", department_id)
+            if eff_mandal_id is not None:
+                m_row = conn.execute("SELECT district_id FROM mandals WHERE id = ?", (eff_mandal_id,)).fetchone()
+                if m_row is None:
+                    raise ValueError("Selected mandal does not exist.")
+                if eff_dist_id is None:
+                    eff_dist_id = int(m_row["district_id"])
+                if clean_tvs:
+                    for tv_id in clean_tvs:
+                        tv = conn.execute(
+                            "SELECT id, mandal_id FROM towns_villages WHERE id = ?",
+                            (tv_id,),
+                        ).fetchone()
+                        if tv is None or int(tv["mandal_id"]) != int(eff_mandal_id):
+                            raise ValueError("Every assigned village/town must belong to your mandal.")
+                else:
+                    has_tvs = conn.execute(
+                        "SELECT 1 FROM towns_villages WHERE mandal_id = ? AND is_active = 1 LIMIT 1",
+                        (eff_mandal_id,),
+                    ).fetchone()
+                    if has_tvs is not None:
+                        raise ValueError("Select at least one village/town inside your mandal for the Employee.")
+            elif eff_dist_id is None:
+                raise ValueError("A valid district/mandal jurisdiction is required for the Employee.")
+
+    invite = create_setup_invite(
+        email=clean_email,
+        full_name=full_name,
+        role=target_role,
+        username=username,
+        phone=clean_phone,
+        department_id=department_id if target_role == "employee" else None,
+        district_id=eff_dist_id,
+        mandal_id=eff_mandal_id,
+        ttl_hours=ttl_hours,
+        purpose="staff_invite",
+        base_url=base_url,
+        smtp_sender=smtp_sender,
+    )
+
+    with closing(get_connection()) as conn, conn:
+        conn.execute(
+            "UPDATE users SET employee_id = ?, needs_jurisdiction = 0 WHERE id = ?",
+            (clean_emp_id, int(invite["user_id"])),
+        )
+        if target_role == "admin" and eff_dist_id is not None:
+            conn.execute("DELETE FROM admin_jurisdictions WHERE user_id = ?", (int(invite["user_id"]),))
+            conn.execute(
+                "INSERT OR IGNORE INTO admin_jurisdictions (user_id, district_id, department_id) VALUES (?, ?, NULL)",
+                (int(invite["user_id"]), int(eff_dist_id)),
+            )
+        _bind_user_jurisdictions_in_conn(
+            conn,
+            int(invite["user_id"]),
+            target_role,
+            district_id=eff_dist_id,
+            mandal_id=eff_mandal_id,
+            urban_body_unit_id=urban_body_unit_id,
+            town_village_ids=clean_tvs,
+            assigned_by=actor.get("id"),
+        )
+        _write_audit_log(
+            conn,
+            actor,
+            "STAFF_INVITED",
+            "user",
+            target_id=str(invite["user_id"]),
+            old_value="",
+            new_value=f"role={target_role},email={clean_email},emp_id={clean_emp_id},dist={eff_dist_id},mandal={eff_mandal_id}",
+            reason=f"Invited by {actor.get('username', '')}",
+        )
+    return invite
+
+
+def get_staff_vacancies(actor: dict | None) -> dict:
+    """
+    Report coverage vacancies across jurisdictions visible to actor:
+      - districts missing active super_admin (for state_head)
+      - mandals missing active admin (for state_head / district super_admin)
+      - understaffed villages below target_employees (for state_head / super_admin / mandal admin)
+    """
+    require(actor, "view_all")
+    role = actor.get("role")
+    eff_dist = int(actor["district_id"]) if role in ("super_admin", "admin") and actor.get("district_id") is not None else None
+    eff_mandal = int(actor["mandal_id"]) if role == "admin" and actor.get("mandal_id") is not None else None
+
+    with closing(get_connection()) as conn:
+        vacant_districts: list[dict] = []
+        if role == "state_head":
+            vacant_districts = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT d.id AS district_id, d.name AS district_name
+                    FROM districts d
+                    WHERE COALESCE(d.is_active, 1) = 1
+                      AND NOT EXISTS (
+                        SELECT 1 FROM users u
+                        WHERE u.role = 'super_admin' AND u.is_active = 1 AND u.district_id = d.id
+                      )
+                    ORDER BY d.name
+                    """
+                ).fetchall()
+            ]
+
+        vacant_mandals: list[dict] = []
+        if role in ("state_head", "super_admin"):
+            m_clause = "WHERE COALESCE(m.is_active, 1) = 1"
+            m_params: list = []
+            if eff_dist is not None:
+                m_clause += " AND m.district_id = ?"
+                m_params.append(eff_dist)
+            vacant_mandals = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT m.id AS mandal_id, m.name AS mandal_name, d.id AS district_id, d.name AS district_name
+                    FROM mandals m
+                    JOIN districts d ON d.id = m.district_id
+                    {m_clause}
+                      AND NOT EXISTS (
+                        SELECT 1 FROM users u
+                        WHERE u.role = 'admin' AND u.is_active = 1 AND u.mandal_id = m.id
+                      )
+                    ORDER BY d.name, m.name
+                    """,
+                    tuple(m_params),
+                ).fetchall()
+            ]
+
+    from core.locations import get_mandal_village_coverage
+
+    village_rows = get_mandal_village_coverage(actor, mandal_id=eff_mandal, district_id=eff_dist)
+    understaffed_villages = [v for v in village_rows if v["vacancy_gap"] > 0]
+    return {
+        "vacant_districts": vacant_districts,
+        "vacant_mandals": vacant_mandals,
+        "understaffed_villages": understaffed_villages,
+    }
+
+
+def get_audit_logs(
+    actor: dict | None,
+    *,
+    action: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """Return system/role/jurisdiction `audit_logs` rows (state_head or super_admin oversight)."""
+    require(actor, "view_admin_oversight")
+    clauses = ["1=1"]
+    params: list = []
+    if action:
+        clauses.append("action = ?")
+        params.append(action)
+    if actor.get("role") == "super_admin":
+        clauses.append("(actor = ? OR new_value LIKE ?)")
+        params.extend([actor.get("username", ""), f"%dist={actor.get('district_id')}%"])
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+            (*params, int(limit)),
+        ).fetchall()
+    return [dict(r) for r in rows]

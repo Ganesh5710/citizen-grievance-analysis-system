@@ -112,9 +112,23 @@ def _assert_admin_jurisdiction(
     actor: dict,
     district_id: int | None,
     department_id: int,
+    mandal_id: int | None = None,
 ) -> None:
-    """Enforce district (+ optional department) scope for admins. Super Admin bypasses cleanly."""
-    if actor.get("role") != "admin":
+    """
+    Enforce jurisdiction scope across administrative tiers:
+      - state_head: whole state (read-only)
+      - super_admin: strictly their own district (if assigned)
+      - admin: strictly their own mandal (if assigned) and district/department scope
+    """
+    role = actor.get("role")
+    if role == "state_head":
+        return
+    if role == "super_admin":
+        a_dist = actor.get("district_id")
+        if a_dist is not None and (district_id is None or int(district_id) != int(a_dist)):
+            raise PermissionError("District Super Admin can only access complaints inside their own district.")
+        return
+    if role != "admin":
         return
     scopes = _get_admin_jurisdictions_in_conn(conn, actor)
     if district_id is None:
@@ -126,6 +140,9 @@ def _assert_admin_jurisdiction(
         for d_id, dep_id in scopes
     ):
         raise PermissionError("You do not have jurisdiction over complaints in this district/department.")
+    a_mandal = actor.get("mandal_id")
+    if a_mandal is not None and mandal_id is not None and int(mandal_id) != int(a_mandal):
+        raise PermissionError("Mandal Admin can only access complaints inside their own mandal.")
 
 
 def _row_to_complaint(row, photo_count: int = 0, now: datetime | None = None) -> dict:
@@ -708,6 +725,7 @@ def get_complaints(user: dict | None, now: datetime | None = None) -> list[dict]
                     ).fetchall()
             elif role == "admin":
                 scopes = _get_admin_jurisdictions_in_conn(conn, user)
+                a_mandal = user.get("mandal_id")
                 if not scopes:
                     rows = conn.execute(
                         _BASE_SELECT
@@ -725,7 +743,20 @@ def get_complaints(user: dict | None, now: datetime | None = None) -> list[dict]
                             d_id == r["district_id"] and (dep_id is None or dep_id == r["department_id"])
                             for d_id, dep_id in scopes
                         )
+                        and (a_mandal is None or r["mandal_id"] is None or int(r["mandal_id"]) == int(a_mandal))
                     ]
+            elif role == "super_admin":
+                sa_dist = user.get("district_id")
+                if sa_dist is not None:
+                    rows = conn.execute(
+                        _BASE_SELECT
+                        + " WHERE c.is_deleted = 0 AND c.district_id = ? ORDER BY c.created_at DESC, c.id DESC",
+                        (int(sa_dist),),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        _BASE_SELECT + " WHERE c.is_deleted = 0 ORDER BY c.created_at DESC, c.id DESC"
+                    ).fetchall()
             else:
                 rows = conn.execute(
                     _BASE_SELECT
@@ -786,8 +817,10 @@ def get_complaint_detail(user: dict | None, complaint_id: int, now: datetime | N
                     )
                     if not can_see_unassigned:
                         raise PermissionError("Employees can only view tasks assigned to them.")
-        elif role == "admin":
-            _assert_admin_jurisdiction(conn, user, row["district_id"], row["department_id"])
+        elif role in ("admin", "super_admin"):
+            _assert_admin_jurisdiction(
+                conn, user, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+            )
 
     cnt = get_image_counts_map([row["id"]]).get(row["id"], 0)
     detail = _row_to_complaint(row, photo_count=cnt, now=now)
@@ -1038,7 +1071,9 @@ def assign_task(
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint with id {complaint_id} not found.")
 
-        _assert_admin_jurisdiction(conn, actor, row["district_id"], row["department_id"])
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
 
         new_emp_username = "Unassigned"
         if employee_id is not None:
@@ -1054,7 +1089,9 @@ def assign_task(
             if row["district_id"] is not None:
                 if emp["district_id"] is None or int(emp["district_id"]) != int(row["district_id"]):
                     raise ValueError("Employee must belong to the complaint's district jurisdiction.")
-                if emp["mandal_id"] is not None and row["mandal_id"] is not None:
+                # Mandal admins are restricted to employees inside their mandal;
+                # District Super Admin may reassign across mandals inside the district.
+                if actor.get("role") == "admin" and emp["mandal_id"] is not None and row["mandal_id"] is not None:
                     if int(emp["mandal_id"]) != int(row["mandal_id"]):
                         raise ValueError("Employee mandal jurisdiction does not match the complaint.")
             elif emp["district_id"] is not None:
@@ -1241,10 +1278,11 @@ def update_complaint(
     clean_override = sanitize_text(override_reason or "", max_length=500, field_name="Override reason")
     effective_reason = clean_override or clean_remark
 
-    if new_status == "Resolved" and len(clean_remark) < 10 and len(clean_override) < 10:
-        raise ValueError(
-            "Resolving a complaint requires a closing remark of at least 10 characters."
-        )
+    if new_status in ("Resolved", "Closed") and len(clean_remark) < 10 and len(clean_override) < 10:
+        if new_status == "Resolved" or user.get("role") == "employee":
+            raise ValueError(
+                "Resolving a complaint requires a closing remark of at least 10 characters."
+            )
 
     after_list = list(after_files) if after_files else []
     prepared_after = prepare_images(after_list) if after_list else []
@@ -1256,7 +1294,7 @@ def update_complaint(
         row = conn.execute(
             """
             SELECT c.incident_id, c.text, c.duration_hours, c.duration_matched_text,
-                   c.status, c.department_id, c.district_id, c.priority, c.assigned_to,
+                   c.status, c.department_id, c.district_id, c.mandal_id, c.priority, c.assigned_to,
                    c.due_at, c.resolved_at, c.created_at, c.reopen_count, c.is_deleted,
                    d.name AS dept_name,
                    emp.username AS old_emp_username
@@ -1280,8 +1318,10 @@ def update_complaint(
                 user.get("district_id") is None or int(user["district_id"]) != int(row["district_id"])
             ):
                 raise PermissionError("Employees can only update complaints in their jurisdiction.")
-        elif user.get("role") == "admin":
-            _assert_admin_jurisdiction(conn, user, row["district_id"], row["department_id"])
+        elif user.get("role") in ("admin", "super_admin"):
+            _assert_admin_jurisdiction(
+                conn, user, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+            )
 
         old_status = row["status"]
         old_dept_id = row["department_id"]
@@ -1666,20 +1706,26 @@ def submit_feedback(
 
 def delete_complaint(user: dict | None, complaint_id: int, reason: str = "") -> None:
     """
-    Soft-delete a complaint (super_admin only) and write an audit row to complaint_updates.
+    Soft-delete a complaint inside District Super Admin's district with a mandatory reason (>= 5 chars)
+    and write audit rows to complaint_updates and audit_logs.
     """
     require(user, "delete_complaint")
 
     clean_reason = sanitize_text(reason, max_length=500, field_name="Deletion reason")
+    if len(clean_reason) < 5:
+        raise ValueError("Soft-deleting a complaint requires a mandatory reason (at least 5 characters).")
     now_str = _fmt_dt(_utc_now())
 
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
-            "SELECT id, status, is_deleted FROM complaints WHERE id = ?",
+            "SELECT id, status, district_id, department_id, mandal_id, is_deleted FROM complaints WHERE id = ?",
             (complaint_id,),
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint with id {complaint_id} not found.")
+        _assert_admin_jurisdiction(
+            conn, user, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
 
         conn.execute(
             """
@@ -1694,14 +1740,45 @@ def delete_complaint(user: dict | None, complaint_id: int, reason: str = "") -> 
                 user.get("username", ""),
                 row["status"],
                 row["status"],
-                clean_reason or "Complaint deleted by Super Admin",
+                clean_reason,
                 now_str,
             ),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_id, actor, action, target_type, target_id, old_value, new_value, reason, created_at)
+            VALUES (?, ?, 'SOFT_DELETE_COMPLAINT', 'complaint', ?, 'Active', 'Deleted', ?, ?)
+            """,
+            (user["id"], user.get("username", ""), str(complaint_id), clean_reason, now_str),
         )
         conn.execute(
             "UPDATE complaints SET is_deleted = 1, updated_at = ? WHERE id = ?",
             (now_str, complaint_id),
         )
+
+
+def override_complaint_status(
+    actor: dict | None,
+    complaint_id: int,
+    new_status: str,
+    reason: str,
+) -> dict:
+    """District Super Admin explicit status override with mandatory audit reason (>= 5 chars)."""
+    require(actor, "override_complaint_status")
+    clean_reason = sanitize_text(reason or "", max_length=500, field_name="Override reason")
+    if len(clean_reason) < 5:
+        raise ValueError("District Super Admin status override requires a mandatory reason (at least 5 characters).")
+    if new_status == "Resolved" and len(clean_reason) < 10:
+        raise ValueError("Overriding status to Resolved requires a closing reason of at least 10 characters.")
+    update_complaint(
+        actor,
+        complaint_id,
+        new_status=new_status,
+        remark=clean_reason,
+        override_reason=clean_reason,
+    )
+    return get_complaint_detail(actor, complaint_id)
 
 
 def withdraw_complaint(

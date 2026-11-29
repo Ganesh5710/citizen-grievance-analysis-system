@@ -81,7 +81,7 @@ class TestPhase4AbuseAndSpam(unittest.TestCase):
         cls.water_id = depts["Water"]
         cls.adm = auth_mod.create_admin_account(cls.sa, "p4_adm", "P4 Admin", "Pass@1234", [1])
         cls.emp = auth_mod.create_user_account(
-            cls.sa, "p4_emp", "P4 Emp", "Pass@1234", "employee",
+            cls.adm, "p4_emp", "P4 Emp", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
 

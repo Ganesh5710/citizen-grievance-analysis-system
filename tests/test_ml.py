@@ -48,6 +48,10 @@ class TestMLPhase1(unittest.TestCase):
         cls.auth = auth_mod
         cls.dept_mod = dept_mod
 
+        sh = cls.auth.login("statehead", "SeedTest@123")
+        cls.auth.change_own_password(sh, "SeedTest@123", "StatePass@123")
+        cls.state_head = cls.auth.login("statehead", "StatePass@123")
+
         cls.super_admin = cls.auth.login("superadmin", "SeedTest@123")
         cls.auth.change_own_password(cls.super_admin, "SeedTest@123", "SuperPass@123")
         cls.super_admin = cls.auth.login("superadmin", "SuperPass@123")
@@ -116,7 +120,11 @@ class TestMLPhase1(unittest.TestCase):
         with self.assertRaises(PermissionError):
             ml_svc.retrain_ml_models(self.admin)
         with self.assertRaises(PermissionError):
+            ml_svc.retrain_ml_models(self.super_admin)
+        with self.assertRaises(PermissionError):
             ml_svc.activate_ml_model(self.employee, active_before["version"])
+        with self.assertRaises(PermissionError):
+            ml_svc.activate_ml_model(self.super_admin, active_before["version"])
 
         from ml.trainer import train_and_evaluate
 
@@ -133,9 +141,9 @@ class TestMLPhase1(unittest.TestCase):
         active_after = next(m for m in models_after if m["is_active"] == 1)
         self.assertEqual(active_after["version"], active_before["version"])
 
-        # Manual activation switches the active pointer
-        ml_svc.activate_ml_model(self.super_admin, candidate_meta["version"])
-        models_switched = ml_svc.list_ml_models(self.super_admin)
+        # Manual activation switches the active pointer (state_head only)
+        ml_svc.activate_ml_model(self.state_head, candidate_meta["version"])
+        models_switched = ml_svc.list_ml_models(self.state_head)
         active_switched = next(m for m in models_switched if m["is_active"] == 1)
         self.assertEqual(active_switched["version"], candidate_meta["version"])
 

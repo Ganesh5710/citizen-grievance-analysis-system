@@ -83,7 +83,7 @@ class TestPhase2ForecastPredictionAnomaly(unittest.TestCase):
 
         cls.adm_gnt = auth_mod.create_admin_account(cls.sa, "p2_adm_gnt", "Gnt Admin", "Pass@1234", [1])
         cls.emp_w = auth_mod.create_user_account(
-            cls.sa, "p2_emp_w", "Water Emp", "Pass@1234", "employee",
+            cls.adm_gnt, "p2_emp_w", "Water Emp", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.citizen = auth_mod.register("p2_cit", "P2 Citizen", "Pass@1234")

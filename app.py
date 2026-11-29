@@ -16,7 +16,7 @@ import streamlit as st
 # evict stale cached submodules before importing new symbols.
 _PRE_DB = sys.modules.get("core.database")
 _PRE_AUTH = sys.modules.get("core.auth")
-if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-28-r2") or (
+if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p1") or (
     _PRE_AUTH is not None and not hasattr(_PRE_AUTH, "confirm_password_reset")
 ):
     for _mod_name in list(sys.modules):
@@ -315,6 +315,7 @@ def render_topbar(user: dict) -> None:
         "employee":    "cgs-badge-purple",
         "admin":       "cgs-badge-warning",
         "super_admin": "cgs-badge-danger",
+        "state_head":  "cgs-badge-danger",
     }
     badge_cls = role_badges.get(user["role"], "cgs-badge-neutral")
     safe_name = html.escape(str(user["full_name"]))
@@ -322,8 +323,11 @@ def render_topbar(user: dict) -> None:
 
     col1, col2 = st.columns([6, 1], vertical_alignment="center")
     extra_scope = ""
-    if user.get("district_name"):
-        extra_scope += f" <span class='cgs-muted'>|</span> <span>{html.escape(str(user['district_name']))}</span>"
+    scope_txt = user.get("district") or user.get("district_name") or ""
+    if user.get("mandal"):
+        scope_txt = f"{user['mandal']} ({scope_txt})" if scope_txt else user["mandal"]
+    if scope_txt:
+        extra_scope += f" <span class='cgs-muted'>|</span> <span>{html.escape(str(scope_txt))}</span>"
     with col1:
         render_html(
             f"""<div class="cgs-top-bar">
@@ -434,7 +438,7 @@ def main() -> None:
 
     role = user["role"]
 
-    if role in ("employee", "admin", "super_admin"):
+    if role in ("employee", "admin", "super_admin", "state_head"):
         _show_default_password_warning()
 
     if role == "user":
@@ -452,6 +456,10 @@ def main() -> None:
     elif role == "super_admin":
         from ui.super_admin import render_super_admin_page
         render_super_admin_page(user)
+
+    elif role == "state_head":
+        from ui.state_head import render_state_head_page
+        render_state_head_page(user)
 
     else:
         st.error(f"Unknown role: {html.escape(str(role))}. Please contact support.")

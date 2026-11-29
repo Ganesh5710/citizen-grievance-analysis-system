@@ -367,8 +367,8 @@ def resolve_spam_in_conn(
 
 
 def lift_spam_block(actor: dict | None, target_user_id: int, reason: str) -> dict:
-    """Super Admin lifts a temporary spam block on a user with mandatory reason and audit log."""
-    require(actor, "manage_users")
+    """Super Admin or State Head lifts a temporary spam block on a user with mandatory reason and audit log."""
+    require(actor, "manage_moderation")
     clean_reason = sanitize_text(reason or "", max_length=500, field_name="Unblock reason")
     if len(clean_reason) < 5:
         raise ValueError("Reason for lifting spam block is required (at least 5 characters).")
@@ -404,7 +404,7 @@ def lift_spam_block(actor: dict | None, target_user_id: int, reason: str) -> dic
 
 
 def get_moderation_audit_logs(actor: dict | None, limit: int = 100) -> list[dict]:
-    require(actor, "manage_users")
+    require(actor, "manage_moderation")
     with closing(_db.get_connection()) as conn:
         rows = conn.execute(
             "SELECT * FROM moderation_audit_log ORDER BY created_at DESC, id DESC LIMIT ?",

@@ -80,7 +80,7 @@ class TestPhase3Notifications(unittest.TestCase):
 
         cls.adm = auth_mod.create_admin_account(cls.sa, "p3_adm", "P3 Admin", "Pass@1234", [1])
         cls.emp = auth_mod.create_user_account(
-            cls.sa, "p3_emp", "P3 Emp", "Pass@1234", "employee",
+            cls.adm, "p3_emp", "P3 Emp", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.cit = auth_mod.register("p3_cit", "Secret Citizen Name", "Pass@1234")

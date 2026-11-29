@@ -135,7 +135,7 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
         cls.adm_guntur = auth_mod.create_admin_account(cls.sa, "sa_guntur", "Guntur Admin", "Pass@1234", [cls.guntur_id])
         cls.adm_krishna = auth_mod.create_admin_account(cls.sa, "sa_krishna", "Krishna Admin", "Pass@1234", [cls.krishna_id])
         cls.emp_guntur = auth_mod.create_user_account(
-            cls.sa, "emp_gnt_addr", "Gnt Officer", "Pass@1234", "employee",
+            cls.adm_guntur, "emp_gnt_addr", "Gnt Officer", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=cls.guntur_id,
         )
         cls.cit1 = auth_mod.register("addr_cit_1", "Rama Rao", "Pass@1234", phone="9876501111", email="rama@example.com")

@@ -284,6 +284,8 @@ class TestPriorityRulesConfigServiceAndAging(unittest.TestCase):
         cls.pr = pr_mod
         cls.sla = sla_mod
 
+        sh = cls.auth.login("statehead", "SeedTest@123")
+        cls.statehead = cls.auth.change_own_password(sh, "SeedTest@123", "StatePass@123")
         sa = cls.auth.login("superadmin", "SeedTest@123")
         cls.superadmin = cls.auth.change_own_password(sa, "SeedTest@123", "SuperPass@123")
         adm = cls.auth.login("admin", "SeedTest@123")
@@ -303,14 +305,16 @@ class TestPriorityRulesConfigServiceAndAging(unittest.TestCase):
         self.assertEqual(self.pr.map_duration_to_priority(24.0, "Roads"), "Medium")
         self.assertEqual(self.pr.map_duration_to_priority(24.0, "Water"), "Medium")
 
-        # Non-super_admin cannot modify rules
+        # Non-state_head (including admin and district super_admin) cannot modify rules
         with self.assertRaises(PermissionError):
             self.pr.save_priority_rules(self.admin, {"default": {"medium_min_hours": 48, "high_min_hours": 168}})
+        with self.assertRaises(PermissionError):
+            self.pr.save_priority_rules(self.superadmin, {"default": {"medium_min_hours": 48, "high_min_hours": 168}})
 
-        # Super Admin sets default medium_min_hours=48 -> 24h ("since yesterday") is now Low by default,
+        # State Head sets default medium_min_hours=48 -> 24h ("since yesterday") is now Low by default,
         # while Water keeps its 24h override -> Medium!
         self.pr.save_priority_rules(
-            self.superadmin,
+            self.statehead,
             {
                 "default": {"medium_min_hours": 48.0, "high_min_hours": 168.0},
                 "department_overrides": {
@@ -326,11 +330,11 @@ class TestPriorityRulesConfigServiceAndAging(unittest.TestCase):
 
         audits = self.pr.get_priority_rule_audit_logs(self.superadmin)
         self.assertGreaterEqual(len(audits), 1)
-        self.assertEqual(audits[0]["actor_username"], "superadmin")
+        self.assertEqual(audits[0]["actor_username"], "statehead")
 
         # Restore 24h default cleanly
         self.pr.save_priority_rules(
-            self.superadmin,
+            self.statehead,
             {
                 "default": {"medium_min_hours": 24.0, "high_min_hours": 168.0},
                 "department_overrides": {

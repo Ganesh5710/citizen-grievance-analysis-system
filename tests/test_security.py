@@ -104,11 +104,11 @@ class TestSecurityAndPlatform(unittest.TestCase):
         cls.adm1 = auth_mod.create_admin_account(cls.sa, "sec_adm1", "Sec Admin Guntur", "Pass@1234", [1])
         cls.adm2 = auth_mod.create_admin_account(cls.sa, "sec_adm2", "Sec Admin Krishna", "Pass@1234", [2])
         cls.emp1 = auth_mod.create_user_account(
-            cls.sa, "sec_emp1", "Sec Emp Guntur", "Pass@1234", "employee",
+            cls.adm1, "sec_emp1", "Sec Emp Guntur", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.emp2 = auth_mod.create_user_account(
-            cls.sa, "sec_emp2", "Sec Emp Other", "Pass@1234", "employee",
+            cls.adm1, "sec_emp2", "Sec Emp Other", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=1,
         )
         cls.cit_a = auth_mod.register("sec_cit_a", "Citizen Alpha", "Pass@1234", phone="9999900001", email="alpha@example.com")

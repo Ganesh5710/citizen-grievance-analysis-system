@@ -115,11 +115,11 @@ class TestPhase5SelfService(unittest.TestCase):
             cls.sa, "p5_admin", "Phase 5 District Admin", "Pass@1234", [cls.loc["district_id"]]
         )
         cls.emp_water = auth_mod.create_user_account(
-            cls.sa, "p5_emp_water", "P5 Water Officer", "Pass@1234", "employee",
+            cls.admin, "p5_emp_water", "P5 Water Officer", "Pass@1234", "employee",
             department_id=cls.water_id, district_id=cls.loc["district_id"],
         )
         cls.emp_elec = auth_mod.create_user_account(
-            cls.sa, "p5_emp_elec", "P5 Elec Officer", "Pass@1234", "employee",
+            cls.admin, "p5_emp_elec", "P5 Elec Officer", "Pass@1234", "employee",
             department_id=cls.elec_id, district_id=cls.loc["district_id"],
         )
 
