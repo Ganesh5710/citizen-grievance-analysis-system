@@ -24,6 +24,42 @@ MAX_IMAGES_PER_COMPLAINT = 3
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_IMAGE_DIMENSION = 1600
 
+
+def get_storage_backend() -> str:
+    """Return configured image storage backend: 'local' (default), 'db', or 'gcs'."""
+    val = os.environ.get("STORAGE_BACKEND", "local").strip().lower()
+    return val if val in ("local", "db", "gcs") else "local"
+
+
+def _upload_gcs_bytes(key: str, data: bytes, mime_type: str) -> bool:
+    bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
+    if not bucket_name:
+        return False
+    try:
+        from google.cloud import storage  # type: ignore
+
+        client = storage.Client()
+        bucket = client.bucket(bucket_name)
+        blob = bucket.blob(key)
+        blob.upload_from_string(data, content_type=mime_type)
+        return True
+    except Exception:
+        return False
+
+
+def _download_gcs_bytes(key: str) -> bytes | None:
+    bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
+    if not bucket_name or not key:
+        return None
+    try:
+        from google.cloud import storage  # type: ignore
+
+        client = storage.Client()
+        blob = client.bucket(bucket_name).blob(key)
+        return blob.download_as_bytes()
+    except Exception:
+        return None
+
 _FORMAT_META: dict[str, tuple[str, str]] = {
     "JPEG": (".jpg", "image/jpeg"),
     "PNG":  (".png", "image/png"),
@@ -235,26 +271,51 @@ def save_prepared_images_in_conn(
     if not prepared:
         return []
 
+    backend = get_storage_backend()
     target_dir = get_uploads_dir() / str(complaint_id)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    if backend == "local":
+        target_dir.mkdir(parents=True, exist_ok=True)
     ts = now or _utc_now()
     created: list[dict] = []
     stage = "after" if photo_stage == "after" else "initial"
     src_tag = "staff_update" if stage == "after" else "citizen_upload"
 
     for clean_bytes, stored_name, safe_orig, mime_type in prepared:
-        dest_path = target_dir / stored_name
-        dest_path.write_bytes(clean_bytes)
         size_bytes = len(clean_bytes)
+        used_backend = backend
+        storage_key = f"complaints/{complaint_id}/{stored_name}"
+        db_blob: bytes | None = None
+
+        if backend == "gcs":
+            if not _upload_gcs_bytes(storage_key, clean_bytes, mime_type):
+                used_backend = "db"
+                db_blob = clean_bytes
+        elif backend == "db":
+            db_blob = clean_bytes
+        else:
+            dest_path = target_dir / stored_name
+            dest_path.write_bytes(clean_bytes)
 
         cursor = conn.execute(
             """
             INSERT INTO complaint_images
                 (complaint_id, uploaded_by, stored_filename, original_filename,
-                 mime_type, file_size, photo_stage, created_at, is_removed)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                 mime_type, file_size, photo_stage, storage_backend, storage_key, image_bytes, created_at, is_removed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
-            (complaint_id, actor["id"], stored_name, safe_orig, mime_type, size_bytes, stage, ts),
+            (
+                complaint_id,
+                actor["id"],
+                stored_name,
+                safe_orig,
+                mime_type,
+                size_bytes,
+                stage,
+                used_backend,
+                storage_key,
+                db_blob,
+                ts,
+            ),
         )
         created.append({
             "id":                cursor.lastrowid,
@@ -265,6 +326,7 @@ def save_prepared_images_in_conn(
             "mime_type":         mime_type,
             "file_size":         size_bytes,
             "photo_stage":       stage,
+            "storage_backend":   used_backend,
             "created_at":        ts,
         })
 
@@ -372,7 +434,10 @@ def get_images(actor: dict | None, complaint_id: int) -> list[dict]:
         rows = conn.execute(
             """
             SELECT id, complaint_id, uploaded_by, stored_filename, original_filename,
-                   mime_type, file_size, COALESCE(photo_stage, 'initial') AS photo_stage, created_at
+                   mime_type, file_size, COALESCE(photo_stage, 'initial') AS photo_stage,
+                   COALESCE(storage_backend, 'local') AS storage_backend,
+                   COALESCE(storage_key, '') AS storage_key,
+                   image_bytes, created_at
             FROM complaint_images
             WHERE complaint_id = ? AND is_removed = 0
             ORDER BY id ASC
@@ -383,8 +448,21 @@ def get_images(actor: dict | None, complaint_id: int) -> list[dict]:
     uploads_dir = get_uploads_dir() / str(complaint_id)
     results: list[dict] = []
     for row in rows:
-        file_path = uploads_dir / Path(row["stored_filename"]).name
-        data = file_path.read_bytes() if file_path.is_file() else b""
+        sb = row["storage_backend"]
+        data = b""
+        if sb == "db" and row["image_bytes"] is not None:
+            data = bytes(row["image_bytes"])
+        elif sb == "gcs":
+            gcs_bytes = _download_gcs_bytes(row["storage_key"])
+            if gcs_bytes is not None:
+                data = gcs_bytes
+            elif row["image_bytes"] is not None:
+                data = bytes(row["image_bytes"])
+        else:
+            file_path = uploads_dir / Path(row["stored_filename"]).name
+            data = file_path.read_bytes() if file_path.is_file() else (
+                bytes(row["image_bytes"]) if row["image_bytes"] is not None else b""
+            )
         results.append({
             "id":                row["id"],
             "complaint_id":      row["complaint_id"],
@@ -394,6 +472,7 @@ def get_images(actor: dict | None, complaint_id: int) -> list[dict]:
             "mime_type":         row["mime_type"],
             "file_size":         row["file_size"],
             "photo_stage":       row["photo_stage"],
+            "storage_backend":   sb,
             "created_at":        row["created_at"],
             "data":              data,
         })

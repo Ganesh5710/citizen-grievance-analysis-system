@@ -16,7 +16,7 @@ import streamlit as st
 # evict stale cached submodules before importing new symbols.
 _PRE_DB = sys.modules.get("core.database")
 _PRE_AUTH = sys.modules.get("core.auth")
-if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p2") or (
+if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p4") or (
     _PRE_AUTH is not None and not hasattr(_PRE_AUTH, "confirm_password_reset")
 ):
     for _mod_name in list(sys.modules):

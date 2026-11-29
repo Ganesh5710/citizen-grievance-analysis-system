@@ -16,7 +16,9 @@ from core.complaints import (
     get_complaint_detail,
     get_complaint_feedback,
     get_complaints,
+    get_appeal_for_complaint,
     submit_complaint,
+    submit_complaint_appeal,
     submit_feedback,
     withdraw_complaint,
 )
@@ -965,6 +967,29 @@ def render_citizen_page(user: dict) -> None:
                                     st.error(str(exc))
 
                 _render_citizen_feedback_section(user, detail)
+                if detail.get("status") == "Closed":
+                    existing_ap = get_appeal_for_complaint(user, detail["id"])
+                    if existing_ap is not None:
+                        st.info(
+                            f"Appeal Status: **{existing_ap['status']}**"
+                            + (f" — Decision: {existing_ap['decision_note']}" if existing_ap.get("decision_note") else "")
+                        )
+                    else:
+                        with st.expander("Appeal Closed Decision (One-Time Appeal to District Super Admin)"):
+                            ap_reason = st.text_area(
+                                "Appeal Reason (min 10 chars)",
+                                key=f"citizen_appeal_reason_{detail['id']}",
+                                placeholder="Explain why this Closed complaint requires review...",
+                            )
+                            if st.button("Submit Appeal", key=f"citizen_appeal_btn_{detail['id']}"):
+                                try:
+                                    submit_complaint_appeal(user, detail["id"], ap_reason.strip())
+                                    st.session_state["citizen_my_flash"] = (
+                                        f"Appeal submitted for #{detail['incident_id']}."
+                                    )
+                                    st.rerun()
+                                except (PermissionError, ValueError) as exc:
+                                    st.error(str(exc))
                 st.markdown("#### Status History and Remarks")
                 render_history(detail["id"], user)
 

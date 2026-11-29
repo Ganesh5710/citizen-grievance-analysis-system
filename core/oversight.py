@@ -83,6 +83,12 @@ def run_unassigned_escalation_check(
                 (now_str, now_str, r["id"]),
             )
             dist_lbl = r["dist_name"] or "Unscoped"
+            from core.auth import _find_next_active_supervisor_ids
+
+            targets = _find_next_active_supervisor_ids(
+                conn, district_id=r["district_id"], min_role="super_admin"
+            )
+            eff_role = targets[0]["role"] if targets else "super_admin"
             msg = (
                 f"Ticket #{r['incident_id']} ({r['dept_name']}, {dist_lbl}) has remained "
                 f"unassigned for {elapsed_hrs:.1f}h (limit {limit_hrs:.1f}h)."
@@ -92,25 +98,44 @@ def run_unassigned_escalation_check(
                 INSERT INTO complaint_updates
                     (complaint_id, employee_id, actor_label, field_name,
                      old_status, new_status, old_value, new_value, source, remark, created_at)
-                VALUES (?, NULL, 'system', 'unassigned_escalation', ?, ?, 'Unassigned', 'Escalated to Super Admin',
+                VALUES (?, NULL, 'system', 'unassigned_escalation', ?, ?, 'Unassigned', ?,
                         'system', ?, ?)
                 """,
-                (r["id"], r["status"], r["status"], msg, now_str),
+                (r["id"], r["status"], r["status"], f"Escalated to {eff_role}", msg, now_str),
             )
-            conn.execute(
-                """
-                INSERT INTO notifications
-                    (user_id, target_role, complaint_id, incident_id, title, message, is_read, created_at)
-                VALUES (NULL, 'super_admin', ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    r["id"],
-                    r["incident_id"],
-                    f"Unassigned SLA Alert: #{r['incident_id']}",
-                    msg,
-                    now_str,
-                ),
-            )
+            if targets:
+                for tgt in targets:
+                    conn.execute(
+                        """
+                        INSERT INTO notifications
+                            (user_id, target_role, complaint_id, incident_id, title, message, is_read, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            tgt["id"],
+                            tgt["role"],
+                            r["id"],
+                            r["incident_id"],
+                            f"Unassigned SLA Alert: #{r['incident_id']}",
+                            msg,
+                            now_str,
+                        ),
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO notifications
+                        (user_id, target_role, complaint_id, incident_id, title, message, is_read, created_at)
+                    VALUES (NULL, 'super_admin', ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        r["id"],
+                        r["incident_id"],
+                        f"Unassigned SLA Alert: #{r['incident_id']}",
+                        msg,
+                        now_str,
+                    ),
+                )
             escalated_items.append({
                 "complaint_id": r["id"],
                 "incident_id": r["incident_id"],

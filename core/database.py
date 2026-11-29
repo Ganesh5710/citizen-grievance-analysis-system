@@ -16,7 +16,7 @@ from core.logging_setup import get_logger
 from core.security import generate_temp_password, hash_password
 
 _logger = get_logger("database")
-_CGS_SCHEMA_REV = "2026-11-29-p2"
+_CGS_SCHEMA_REV = "2026-11-29-p4"
 
 # ---------------------------------------------------------------------------
 # Path & DATABASE_URL abstraction
@@ -84,6 +84,7 @@ def translate_sqlite_ddl_for_postgres(ddl: str) -> str:
     )
     out = re.sub(r"\bdatetime\s*\(\s*'now'\s*\)", "CURRENT_TIMESTAMP", out, flags=re.IGNORECASE)
     out = re.sub(r"\bREAL\b", "DOUBLE PRECISION", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bBLOB\b", "BYTEA", out, flags=re.IGNORECASE)
     return out
 
 
@@ -371,14 +372,14 @@ CREATE TABLE IF NOT EXISTS complaints (
     longitude        REAL,
     priority         TEXT NOT NULL CHECK(priority IN ('High','Medium','Low')),
     status           TEXT NOT NULL DEFAULT 'Pending'
-                         CHECK(status IN ('Submitted','Awaiting Assignment','Pending','Assigned','In Progress','Resolved','Reopened','Closed','Withdrawn')),
+                         CHECK(status IN ('Submitted','Awaiting Assignment','Pending','Assigned','In Progress','Paused','Resolved','Reopened','Closed','Withdrawn')),
     assigned_to      INTEGER REFERENCES users(id),
     assigned_by      INTEGER REFERENCES users(id),
     assigned_at      TEXT,
     accepted_at      TEXT,
     assignment_instructions TEXT DEFAULT '',
     due_at           TEXT,
-    escalation_level INTEGER NOT NULL DEFAULT 0 CHECK(escalation_level IN (0, 1, 2)),
+    escalation_level INTEGER NOT NULL DEFAULT 0 CHECK(escalation_level IN (0, 1, 2, 3)),
     unassigned_escalated INTEGER NOT NULL DEFAULT 0,
     unassigned_escalated_at TEXT,
     resolved_at             TEXT,
@@ -398,6 +399,8 @@ CREATE TABLE IF NOT EXISTS complaints (
     withdrawal_requested    INTEGER NOT NULL DEFAULT 0,
     withdrawal_request_reason TEXT DEFAULT '',
     withdrawal_requested_at TEXT,
+    sla_paused_at           TEXT,
+    total_paused_seconds    INTEGER NOT NULL DEFAULT 0,
     created_at              TEXT DEFAULT (datetime('now')),
     updated_at              TEXT DEFAULT (datetime('now'))
 );
@@ -426,6 +429,9 @@ CREATE TABLE IF NOT EXISTS complaint_images (
     mime_type         TEXT NOT NULL,
     file_size         INTEGER NOT NULL,
     photo_stage       TEXT NOT NULL DEFAULT 'initial',
+    storage_backend   TEXT NOT NULL DEFAULT 'local',
+    storage_key       TEXT DEFAULT '',
+    image_bytes       BLOB,
     created_at        TEXT DEFAULT (datetime('now')),
     is_removed        INTEGER NOT NULL DEFAULT 0,
     removed_by        INTEGER REFERENCES users(id),
@@ -687,6 +693,18 @@ CREATE TABLE IF NOT EXISTS email_send_logs (
     status       TEXT NOT NULL DEFAULT 'sent',
     sent_date    TEXT NOT NULL,
     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS complaint_appeals (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    complaint_id  INTEGER NOT NULL UNIQUE REFERENCES complaints(id),
+    user_id       INTEGER NOT NULL REFERENCES users(id),
+    reason        TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Upheld_Reopened','Rejected')),
+    decision_note TEXT DEFAULT '',
+    reviewed_by   INTEGER REFERENCES users(id),
+    reviewed_at   TEXT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 """
 
@@ -983,6 +1001,8 @@ def _migrate_complaints(conn: sqlite3.Connection) -> None:
         or "'Awaiting Assignment'" not in ddl
         or "'Submitted'" not in ddl
         or "'Withdrawn'" not in ddl
+        or "'Paused'" not in ddl
+        or "(0, 1, 2, 3)" not in ddl
     )
     if not needs_rebuild:
         return
@@ -1015,14 +1035,14 @@ def _migrate_complaints(conn: sqlite3.Connection) -> None:
             longitude        REAL,
             priority         TEXT NOT NULL CHECK(priority IN ('High','Medium','Low')),
             status           TEXT NOT NULL DEFAULT 'Pending'
-                                 CHECK(status IN ('Submitted','Awaiting Assignment','Pending','Assigned','In Progress','Resolved','Reopened','Closed','Withdrawn')),
+                                 CHECK(status IN ('Submitted','Awaiting Assignment','Pending','Assigned','In Progress','Paused','Resolved','Reopened','Closed','Withdrawn')),
             assigned_to      INTEGER REFERENCES users(id),
             assigned_by      INTEGER REFERENCES users(id),
             assigned_at      TEXT,
             accepted_at      TEXT,
             assignment_instructions TEXT DEFAULT '',
             due_at           TEXT,
-            escalation_level INTEGER NOT NULL DEFAULT 0 CHECK(escalation_level IN (0, 1, 2)),
+            escalation_level INTEGER NOT NULL DEFAULT 0 CHECK(escalation_level IN (0, 1, 2, 3)),
             unassigned_escalated INTEGER NOT NULL DEFAULT 0,
             unassigned_escalated_at TEXT,
             resolved_at      TEXT,
@@ -1405,14 +1425,20 @@ def init_db() -> None:
                 ("withdrawal_requested", "INTEGER NOT NULL DEFAULT 0"),
                 ("withdrawal_request_reason", "TEXT DEFAULT ''"),
                 ("withdrawal_requested_at", "TEXT"),
+                ("sla_paused_at", "TEXT"),
+                ("total_paused_seconds", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in c_cols:
                     conn.execute(f"ALTER TABLE complaints ADD COLUMN {col_name} {col_def}")
             img_cols = _table_columns(conn, "complaint_images")
-            if img_cols and "photo_stage" not in img_cols:
-                conn.execute(
-                    "ALTER TABLE complaint_images ADD COLUMN photo_stage TEXT NOT NULL DEFAULT 'initial'"
-                )
+            for col_name, col_def in (
+                ("photo_stage", "TEXT NOT NULL DEFAULT 'initial'"),
+                ("storage_backend", "TEXT NOT NULL DEFAULT 'local'"),
+                ("storage_key", "TEXT DEFAULT ''"),
+                ("image_bytes", "BLOB"),
+            ):
+                if img_cols and col_name not in img_cols:
+                    conn.execute(f"ALTER TABLE complaint_images ADD COLUMN {col_name} {col_def}")
             n_cols = _table_columns(conn, "notifications")
             if n_cols:
                 for col_name, col_def in (

@@ -19,6 +19,8 @@ from core.complaints import (
     add_internal_note,
     assign_complaint,
     assign_task,
+    bulk_assign_complaints,
+    bulk_close_complaints,
     claim_complaint,
     delete_complaint,
     get_complaint_detail,
@@ -27,7 +29,11 @@ from core.complaints import (
     get_department_employees,
     get_internal_notes,
     get_suggested_employee,
+    pause_complaint_sla,
+    resume_complaint_sla,
     review_withdrawal_request,
+    suggest_employees_ranked,
+    CANNED_REMARKS,
     transfer_complaint,
     update_complaint,
     update_complaint_location,
@@ -64,6 +70,7 @@ _STATUS_BADGE_CLASSES = {
     "Pending":             "cgs-badge-neutral",
     "Assigned":            "cgs-badge-primary",
     "In Progress":         "cgs-badge-warning",
+    "Paused":              "cgs-badge-neutral",
     "Resolved":            "cgs-badge-success",
     "Reopened":            "cgs-badge-danger",
     "Withdrawn":           "cgs-badge-neutral",
@@ -587,11 +594,18 @@ def _render_edit_and_delete_controls(user: dict, detail: dict, key_prefix: str) 
             mandal_id=detail.get("mandal_id"),
         )
         suggested_emp = get_suggested_employee(user, detail["id"])
+        ranked_emps = suggest_employees_ranked(user, detail["id"])
         if suggested_emp and detail.get("assigned_to") is None:
             st.info(
                 f"Suggested Employee (matching department & jurisdiction, fewest open tasks): "
                 f"**{suggested_emp['username']}** ({suggested_emp['full_name']}, "
                 f"{suggested_emp['open_count']} open)"
+            )
+        elif ranked_emps and detail.get("assigned_to") is None and ranked_emps[0].get("cross_village"):
+            top_x = ranked_emps[0]
+            st.info(
+                f"Cross-Village Suggestion (inside mandal, lowest load): **{top_x['username']}** "
+                f"({top_x['villages']}, {top_x['active_load']} open)"
             )
 
         emp_options: list[int | None] = [None, *[e["id"] for e in dept_emps]]
@@ -720,8 +734,14 @@ def _render_edit_and_delete_controls(user: dict, detail: dict, key_prefix: str) 
                         placeholder="Required reason for admin status override...",
                     )
 
+                remark_tpl = st.selectbox(
+                    "Quick Remark Template (optional)",
+                    options=["Custom remark", *CANNED_REMARKS],
+                    key=f"{key_prefix}_tpl_{version_suffix}",
+                )
                 remark = st.text_area(
                     "Remark (closing remark of at least 10 chars required when resolving)",
+                    value="" if remark_tpl == "Custom remark" else remark_tpl,
                     placeholder="Add progress notes or closing resolution details...",
                     key=f"{key_prefix}_remark_{version_suffix}",
                 )
@@ -757,6 +777,42 @@ def _render_edit_and_delete_controls(user: dict, detail: dict, key_prefix: str) 
                     st.error(f"Validation error: {exc}")
                 except Exception as exc:
                     st.error(f"Unexpected error: {exc}")
+
+            if can(user, "pause_sla") and detail.get("status") not in ("Resolved", "Closed", "Withdrawn"):
+                with st.expander(
+                    "SLA Timer Control (Pause / Resume)"
+                    + (" — CURRENTLY PAUSED" if detail.get("status") == "Paused" else "")
+                ):
+                    if detail.get("status") == "Paused":
+                        st.info(
+                            f"SLA paused since {detail.get('sla_paused_at')} UTC "
+                            f"(prior paused time: {round((detail.get('total_paused_seconds') or 0) / 3600.0, 2)}h)."
+                        )
+                        res_note = st.text_input(
+                            "Resume Note (optional)",
+                            value="Resumed after field dependency cleared",
+                            key=f"{key_prefix}_sla_res_note_{version_suffix}",
+                        )
+                        if st.button("Resume SLA Timer", key=f"{key_prefix}_sla_resume_btn_{version_suffix}"):
+                            try:
+                                resume_complaint_sla(user, detail["id"], res_note.strip())
+                                st.session_state[flash_key] = f"Resumed SLA timer for {detail['incident_id']}."
+                                st.rerun()
+                            except (PermissionError, ValueError) as exc:
+                                st.error(str(exc))
+                    else:
+                        pause_rsn = st.text_input(
+                            "Mandatory Pause Reason (min 5 chars)",
+                            key=f"{key_prefix}_sla_pause_rsn_{version_suffix}",
+                            placeholder="e.g. Awaiting municipal electrical shutoff permit",
+                        )
+                        if st.button("Pause SLA Timer", key=f"{key_prefix}_sla_pause_btn_{version_suffix}"):
+                            try:
+                                pause_complaint_sla(user, detail["id"], pause_rsn.strip())
+                                st.session_state[flash_key] = f"Paused SLA timer for {detail['incident_id']}."
+                                st.rerun()
+                            except (PermissionError, ValueError) as exc:
+                                st.error(str(exc))
 
     # Incident Cluster Merge / Unmerge (Admin in jurisdiction & Super Admin)
     if can(user, "merge_complaints"):
@@ -1355,9 +1411,58 @@ def render_staff_dashboard(user: dict, key_prefix: str) -> None:
         st.caption(f"Showing {total_filtered} of {total} complaints")
 
     st.markdown("---")
+    selectable = filtered if filtered else complaints
+    if can(user, "assign_task") and selectable:
+        with st.expander("Bulk Operations (Assign / Close Selected Tickets)"):
+            inc_to_row = {c["incident_id"]: c for c in selectable if c.get("incident_id")}
+            sel_incs = st.multiselect(
+                "Select Tickets",
+                options=list(inc_to_row.keys()),
+                key=f"{key_prefix}_bulk_select",
+            )
+            bc1, bc2 = st.columns(2)
+            with bc1:
+                bulk_rem = st.text_input(
+                    "Bulk Closing Remark (min 10 chars)",
+                    key=f"{key_prefix}_bulk_close_rem",
+                    placeholder="Verified resolved / consolidated closing remark...",
+                )
+                if st.button("Bulk Close Selected", key=f"{key_prefix}_bulk_close_btn"):
+                    if not sel_incs:
+                        st.warning("Select at least one ticket.")
+                    else:
+                        try:
+                            res_b = bulk_close_complaints(user, [inc_to_row[i]["id"] for i in sel_incs], bulk_rem.strip())
+                            st.success(f"Closed {len(res_b['closed'])} ticket(s). Errors: {len(res_b['errors'])}")
+                            st.rerun()
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
+            with bc2:
+                if sel_incs:
+                    first_c = inc_to_row[sel_incs[0]]
+                    cand_emps = get_department_employees(
+                        user,
+                        first_c["department_id"],
+                        district_id=first_c.get("district_id"),
+                        mandal_id=first_c.get("mandal_id"),
+                    )
+                    if cand_emps:
+                        emp_map = {e["id"]: f"{e['username']} ({e['full_name']}) - {e['open_count']} open" for e in cand_emps}
+                        bulk_emp = st.selectbox(
+                            "Target Employee",
+                            options=list(emp_map.keys()),
+                            format_func=lambda eid: emp_map[eid],
+                            key=f"{key_prefix}_bulk_emp_sel",
+                        )
+                        if st.button("Bulk Assign Selected", key=f"{key_prefix}_bulk_assign_btn"):
+                            res_a = bulk_assign_complaints(
+                                user, [inc_to_row[i]["id"] for i in sel_incs], bulk_emp, reason="Bulk assignment"
+                            )
+                            st.success(f"Assigned {len(res_a['assigned'])} ticket(s). Errors: {len(res_a['errors'])}")
+                            st.rerun()
+
     st.markdown("### Complaint Detail and History")
 
-    selectable = filtered if filtered else complaints
     incident_ids = [c.get("incident_id") for c in selectable if c.get("incident_id")]
     if not incident_ids:
         st.info("No complaints available in this view.")

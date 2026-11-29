@@ -4,7 +4,7 @@ scoping, detail, audit history, claim, assign/reassign, updates, feedback/reopen
 """
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import uuid
 
@@ -34,12 +34,21 @@ VALID_STATUSES = (
     "Pending",
     "Assigned",
     "In Progress",
+    "Paused",
     "Resolved",
     "Reopened",
     "Closed",
     "Withdrawn",
 )
 VALID_PRIORITIES = ("High", "Medium", "Low")
+
+CANNED_REMARKS = (
+    "Field inspection team dispatched to site.",
+    "Site inspected; repair materials and utility clearance scheduled.",
+    "Temporary mitigation completed; permanent restoration in progress.",
+    "Awaiting spare parts / third-party utility shutoff (SLA paused).",
+    "Issue resolved and verified on-site after physical inspection.",
+)
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -148,13 +157,25 @@ def _assert_admin_jurisdiction(
 def _row_to_complaint(row, photo_count: int = 0, now: datetime | None = None) -> dict:
     now_dt = _utc_now(now)
     due_dt = parse_utc(row["due_at"])
+    created_dt = parse_utc(row["created_at"])
     status = row["status"]
-    is_open = status not in ("Resolved", "Closed")
+    is_open = status not in ("Resolved", "Closed", "Withdrawn", "Paused")
     overdue_hours = 0.0
     is_overdue = False
-    if is_open and due_dt is not None and now_dt > due_dt:
-        is_overdue = True
-        overdue_hours = round((now_dt - due_dt).total_seconds() / 3600.0, 1)
+    is_near_breach = False
+    if is_open and due_dt is not None:
+        rem_secs = (due_dt - now_dt).total_seconds()
+        if rem_secs < 0:
+            is_overdue = True
+            overdue_hours = round(abs(rem_secs) / 3600.0, 1)
+        else:
+            total_win_secs = (
+                max(1.0, (due_dt - created_dt).total_seconds())
+                if created_dt is not None
+                else 0.0
+            )
+            if rem_secs < 4 * 3600 or (total_win_secs > 0 and (rem_secs / total_win_secs) < 0.25):
+                is_near_breach = True
 
     return {
         "id":                   row["id"],
@@ -235,7 +256,10 @@ def _row_to_complaint(row, photo_count: int = 0, now: datetime | None = None) ->
         "unassigned_escalated": bool(row["unassigned_escalated"] or 0),
         "unassigned_escalated_at": row["unassigned_escalated_at"],
         "due_at":               row["due_at"],
+        "sla_paused_at":        row["sla_paused_at"] if "sla_paused_at" in row.keys() else None,
+        "total_paused_seconds": int(row["total_paused_seconds"] or 0) if "total_paused_seconds" in row.keys() else 0,
         "is_overdue":           is_overdue,
+        "is_near_breach":       is_near_breach,
         "overdue_hours":        overdue_hours,
         "escalation_level":     int(row["escalation_level"] or 0),
         "resolved_at":          row["resolved_at"],
@@ -337,6 +361,8 @@ SELECT c.id,
            SELECT COUNT(*) FROM complaint_supports cs WHERE cs.complaint_id = c.id
        )) AS cluster_support_count,
        c.is_deleted,
+       c.sla_paused_at,
+       COALESCE(c.total_paused_seconds, 0) AS total_paused_seconds,
        c.created_at,
        c.updated_at
 FROM complaints c
@@ -2263,3 +2289,465 @@ def get_internal_notes(actor: dict | None, complaint_id: int) -> list[dict]:
             (int(complaint_id),),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Master Spec: Cross-Village Suggestions, SLA Pause/Resume, Bulk Ops & Appeals
+# ---------------------------------------------------------------------------
+
+
+def suggest_employees_ranked(actor: dict | None, complaint_id: int) -> list[dict]:
+    """
+    Return active matching-department employees ranked by:
+      1. Same town/village coverage (`same_village=True`, cross_village=False)
+      2. Other villages inside the complaint's mandal (`cross_village=True`, cross_mandal=False)
+      3. For District Super Admin only: employees across other mandals in the same district
+    Ordered by lowest active open-complaint workload first.
+    """
+    require(actor, "assign_task")
+    with closing(_db.get_connection()) as conn:
+        comp = conn.execute(
+            "SELECT id, department_id, district_id, mandal_id, town_village_id, is_deleted FROM complaints WHERE id = ?",
+            (int(complaint_id),),
+        ).fetchone()
+        if comp is None or comp["is_deleted"]:
+            return []
+        _assert_admin_jurisdiction(
+            conn, actor, comp["district_id"], comp["department_id"], mandal_id=comp["mandal_id"]
+        )
+
+        clauses = ["u.role = 'employee'", "u.is_active = 1", "u.department_id = ?"]
+        params: list = [int(comp["department_id"])]
+        if comp["district_id"] is not None:
+            clauses.append("u.district_id = ?")
+            params.append(int(comp["district_id"]))
+        if actor.get("role") == "admin" and comp["mandal_id"] is not None:
+            clauses.append("(u.mandal_id IS NULL OR u.mandal_id = ?)")
+            params.append(int(comp["mandal_id"]))
+
+        emps = conn.execute(
+            f"""
+            SELECT u.id, u.username, u.full_name, u.mandal_id, COALESCE(m.name, '') AS mandal_name,
+                   COUNT(DISTINCT c2.id) AS active_load
+            FROM users u
+            LEFT JOIN mandals m ON m.id = u.mandal_id
+            LEFT JOIN complaints c2
+                ON c2.assigned_to = u.id
+               AND c2.is_deleted = 0
+               AND c2.status NOT IN ('Resolved', 'Closed', 'Withdrawn')
+            WHERE {' AND '.join(clauses)}
+            GROUP BY u.id
+            ORDER BY active_load ASC, u.id ASC
+            """,
+            tuple(params),
+        ).fetchall()
+
+        uj_rows = conn.execute(
+            """
+            SELECT uj.user_id, ju.town_village_id, ju.name AS tv_name
+            FROM user_jurisdictions uj
+            JOIN jurisdiction_units ju ON ju.id = uj.jurisdiction_unit_id
+            WHERE ju.town_village_id IS NOT NULL AND ju.is_active = 1
+            """
+        ).fetchall()
+
+    tv_map: dict[int, set[int]] = {}
+    tv_names: dict[int, list[str]] = {}
+    for ur in uj_rows:
+        uid = int(ur["user_id"])
+        tv_map.setdefault(uid, set()).add(int(ur["town_village_id"]))
+        tv_names.setdefault(uid, []).append(ur["tv_name"])
+
+    comp_tv = comp["town_village_id"]
+    comp_mandal = comp["mandal_id"]
+    ranked: list[dict] = []
+    for e in emps:
+        uid = int(e["id"])
+        emp_tvs = tv_map.get(uid, set())
+        same_village = (comp_tv is not None and int(comp_tv) in emp_tvs)
+        cross_village = bool(comp_tv is not None and not same_village)
+        cross_mandal = bool(comp_mandal is not None and e["mandal_id"] is not None and int(e["mandal_id"]) != int(comp_mandal))
+        tier_rank = 0 if (not cross_village and not cross_mandal) else (1 if not cross_mandal else 2)
+        ranked.append({
+            "id": uid,
+            "username": e["username"],
+            "full_name": e["full_name"],
+            "mandal_id": e["mandal_id"],
+            "mandal_name": e["mandal_name"],
+            "villages": ", ".join(tv_names.get(uid, [])) or e["mandal_name"] or "-",
+            "active_load": int(e["active_load"] or 0),
+            "same_village": same_village,
+            "cross_village": cross_village,
+            "cross_mandal": cross_mandal,
+            "_tier": tier_rank,
+        })
+    ranked.sort(key=lambda r: (r["_tier"], r["active_load"], r["id"]))
+    for r in ranked:
+        r.pop("_tier", None)
+    return ranked
+
+
+def pause_complaint_sla(
+    actor: dict | None,
+    complaint_id: int,
+    reason: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """Pause a complaint's SLA clock with mandatory reason (>= 5 chars) & audit log."""
+    require(actor, "pause_sla")
+    clean_reason = sanitize_text(reason or "", max_length=500, field_name="SLA pause reason")
+    if len(clean_reason) < 5:
+        raise ValueError("Pausing SLA requires a mandatory reason (at least 5 characters).")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+    with closing(_db.get_connection()) as conn, conn:
+        row = conn.execute(
+            "SELECT id, status, district_id, department_id, mandal_id, sla_paused_at, is_deleted FROM complaints WHERE id = ?",
+            (int(complaint_id),),
+        ).fetchone()
+        if row is None or row["is_deleted"]:
+            raise ValueError(f"Complaint {complaint_id} not found.")
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
+        if row["status"] in ("Resolved", "Closed", "Withdrawn"):
+            raise ValueError("Cannot pause SLA on a Resolved, Closed, or Withdrawn complaint.")
+        if row["status"] == "Paused" or row["sla_paused_at"] is not None:
+            raise ValueError("SLA is already paused on this complaint.")
+
+        old_status = row["status"]
+        conn.execute(
+            "UPDATE complaints SET status = 'Paused', sla_paused_at = ?, updated_at = ? WHERE id = ?",
+            (now_str, now_str, int(complaint_id)),
+        )
+        conn.execute(
+            """
+            INSERT INTO complaint_updates
+                (complaint_id, employee_id, actor_label, field_name,
+                 old_status, new_status, old_value, new_value, source, remark, created_at)
+            VALUES (?, ?, ?, 'sla_pause', ?, 'Paused', ?, 'Paused', 'staff_update', ?, ?)
+            """,
+            (int(complaint_id), actor["id"], actor.get("username", ""), old_status, old_status, clean_reason, now_str),
+        )
+    return get_complaint_detail(actor, int(complaint_id), now=now_dt)
+
+
+def resume_complaint_sla(
+    actor: dict | None,
+    complaint_id: int,
+    reason: str = "Resumed work after pause",
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Resume a paused SLA timer, extending `due_at` forward by exact paused duration
+    so paused time never counts toward SLA overdue/breaches.
+    """
+    require(actor, "pause_sla")
+    clean_reason = sanitize_text(reason or "Resumed work after pause", max_length=500, field_name="Resume note")
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+
+    with closing(_db.get_connection()) as conn, conn:
+        row = conn.execute(
+            """
+            SELECT id, status, district_id, department_id, mandal_id, assigned_to,
+                   due_at, sla_paused_at, COALESCE(total_paused_seconds, 0) AS total_paused_seconds, is_deleted
+            FROM complaints WHERE id = ?
+            """,
+            (int(complaint_id),),
+        ).fetchone()
+        if row is None or row["is_deleted"]:
+            raise ValueError(f"Complaint {complaint_id} not found.")
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
+        if row["status"] != "Paused" or row["sla_paused_at"] is None:
+            raise ValueError("Complaint SLA is not currently paused.")
+
+        paused_dt = parse_utc(row["sla_paused_at"]) or now_dt
+        paused_secs = max(0, int((now_dt - paused_dt).total_seconds()))
+        new_total_paused = int(row["total_paused_seconds"]) + paused_secs
+        due_dt = parse_utc(row["due_at"])
+        new_due_str = _fmt_dt(due_dt + timedelta(seconds=paused_secs)) if due_dt is not None else row["due_at"]
+        resumed_status = "In Progress" if row["assigned_to"] is not None else "Awaiting Assignment"
+
+        conn.execute(
+            """
+            UPDATE complaints
+            SET status = ?, sla_paused_at = NULL, total_paused_seconds = ?, due_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (resumed_status, new_total_paused, new_due_str, now_str, int(complaint_id)),
+        )
+        conn.execute(
+            """
+            INSERT INTO complaint_updates
+                (complaint_id, employee_id, actor_label, field_name,
+                 old_status, new_status, old_value, new_value, source, remark, created_at)
+            VALUES (?, ?, ?, 'sla_resume', 'Paused', ?, 'Paused', ?, 'staff_update', ?, ?)
+            """,
+            (
+                int(complaint_id),
+                actor["id"],
+                actor.get("username", ""),
+                resumed_status,
+                resumed_status,
+                f"{clean_reason} (+{round(paused_secs / 3600.0, 2)}h shifted)",
+                now_str,
+            ),
+        )
+    return get_complaint_detail(actor, int(complaint_id), now=now_dt)
+
+
+def bulk_assign_complaints(
+    actor: dict | None,
+    complaint_ids: list[int],
+    employee_id: int,
+    *,
+    reason: str = "Bulk assignment",
+) -> dict:
+    """Batch assign multiple complaints within actor's jurisdiction."""
+    require(actor, "assign_task")
+    assigned: list[int] = []
+    errors: list[tuple[int, str]] = []
+    for cid in complaint_ids:
+        try:
+            assign_task(actor, int(cid), int(employee_id), reason=reason)
+            assigned.append(int(cid))
+        except Exception as exc:
+            errors.append((int(cid), str(exc)))
+    return {"assigned": assigned, "errors": errors}
+
+
+def bulk_close_complaints(
+    actor: dict | None,
+    complaint_ids: list[int],
+    remark: str,
+) -> dict:
+    """Batch close multiple complaints (Admin / District Super Admin) with mandatory closing remark >= 10 chars."""
+    require(actor, "edit_complaint_fields")
+    clean_rem = sanitize_text(remark or "", max_length=1000, field_name="Closing remark")
+    if len(clean_rem) < 10:
+        raise ValueError("Bulk close requires a closing remark of at least 10 characters.")
+    closed: list[int] = []
+    errors: list[tuple[int, str]] = []
+    for cid in complaint_ids:
+        try:
+            update_complaint(actor, int(cid), new_status="Closed", remark=clean_rem, override_reason=clean_rem)
+            closed.append(int(cid))
+        except Exception as exc:
+            errors.append((int(cid), str(exc)))
+    return {"closed": closed, "errors": errors}
+
+
+def submit_complaint_appeal(
+    actor: dict | None,
+    complaint_id: int,
+    reason: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Citizen appeals a 'Closed' complaint ONCE per ticket to their District Super Admin.
+    Skips vacant District Super Admin to State Head cleanly for notifications.
+    """
+    require(actor, "appeal_complaint")
+    clean_reason = sanitize_text(reason or "", max_length=1000, field_name="Appeal reason")
+    if len(clean_reason) < 10:
+        raise ValueError("Appeal reason must be at least 10 characters long.")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+
+    with closing(_db.get_connection()) as conn, conn:
+        comp = conn.execute(
+            "SELECT id, incident_id, user_id, status, district_id, is_deleted FROM complaints WHERE id = ?",
+            (int(complaint_id),),
+        ).fetchone()
+        if comp is None or comp["is_deleted"] or int(comp["user_id"]) != int(actor["id"]):
+            raise PermissionError("You can only appeal your own non-deleted complaints.")
+        if comp["status"] != "Closed":
+            raise ValueError("Only Closed complaints can be appealed.")
+        existing = conn.execute(
+            "SELECT id FROM complaint_appeals WHERE complaint_id = ?",
+            (int(complaint_id),),
+        ).fetchone()
+        if existing is not None:
+            raise ValueError("An appeal has already been submitted for this complaint.")
+
+        cur = conn.execute(
+            """
+            INSERT INTO complaint_appeals (complaint_id, user_id, reason, status, created_at)
+            VALUES (?, ?, ?, 'Pending', ?)
+            """,
+            (int(complaint_id), int(actor["id"]), clean_reason, now_str),
+        )
+        appeal_id = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO complaint_updates
+                (complaint_id, employee_id, actor_label, field_name,
+                 old_status, new_status, old_value, new_value, source, remark, created_at)
+            VALUES (?, ?, ?, 'appeal', 'Closed', 'Closed', 'None', 'Appeal Pending', 'citizen_feedback', ?, ?)
+            """,
+            (int(complaint_id), int(actor["id"]), actor.get("username", ""), clean_reason, now_str),
+        )
+        from core.auth import _find_next_active_supervisor_ids, _insert_staff_notification_in_conn
+
+        targets = _find_next_active_supervisor_ids(
+            conn, district_id=comp["district_id"], min_role="super_admin"
+        )
+        for tgt in targets:
+            _insert_staff_notification_in_conn(
+                conn,
+                user_id=tgt["id"],
+                target_role=tgt["role"],
+                title=f"Citizen Appeal Submitted: #{comp['incident_id']}",
+                message=f"Citizen appealed Closed ticket #{comp['incident_id']}: {clean_reason[:120]}",
+                event_type="complaint_appeal",
+                now_str=now_str,
+            )
+        row = conn.execute("SELECT * FROM complaint_appeals WHERE id = ?", (appeal_id,)).fetchone()
+    return dict(row)
+
+
+def get_appeal_for_complaint(actor: dict | None, complaint_id: int) -> dict | None:
+    get_complaint_detail(actor, int(complaint_id))
+    with closing(_db.get_connection()) as conn:
+        row = conn.execute(
+            "SELECT * FROM complaint_appeals WHERE complaint_id = ?",
+            (int(complaint_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_appeals_for_district(actor: dict | None, *, status_filter: str | None = "Pending") -> list[dict]:
+    """List citizen appeals scoped to District Super Admin's district (or all for State Head)."""
+    require(actor, "view_admin_oversight")
+    clauses = ["c.is_deleted = 0"]
+    params: list = []
+    if status_filter:
+        clauses.append("ca.status = ?")
+        params.append(status_filter)
+    if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+        clauses.append("c.district_id = ?")
+        params.append(int(actor["district_id"]))
+    with closing(_db.get_connection()) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT ca.*, c.incident_id, c.department_id, c.district_id,
+                   d.name AS department_name, COALESCE(dist.name, '') AS district_name,
+                   u.username AS citizen_username
+            FROM complaint_appeals ca
+            JOIN complaints c ON c.id = ca.complaint_id
+            JOIN departments d ON d.id = c.department_id
+            LEFT JOIN districts dist ON dist.id = c.district_id
+            JOIN users u ON u.id = ca.user_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY ca.created_at DESC, ca.id DESC
+            """,
+            tuple(params),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def decide_complaint_appeal(
+    actor: dict | None,
+    appeal_id: int,
+    decision: str,
+    decision_note: str,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """
+    District Super Admin reviews & decides a Pending citizen appeal:
+      - 'Upheld_Reopened': moves Closed ticket -> Reopened (unassigned, fresh SLA)
+      - 'Rejected': keeps Closed and records decision note
+    """
+    require(actor, "override_complaint_status")
+    if decision not in ("Upheld_Reopened", "Rejected"):
+        raise ValueError("Decision must be 'Upheld_Reopened' or 'Rejected'.")
+    clean_note = sanitize_text(decision_note or "", max_length=1000, field_name="Appeal decision note")
+    if len(clean_note) < 5:
+        raise ValueError("Appeal decision note must be at least 5 characters long.")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+
+    with closing(_db.get_connection()) as conn, conn:
+        ap = conn.execute("SELECT * FROM complaint_appeals WHERE id = ?", (int(appeal_id),)).fetchone()
+        if ap is None:
+            raise ValueError(f"Appeal {appeal_id} not found.")
+        if ap["status"] != "Pending":
+            raise ValueError("Appeal has already been decided.")
+
+        comp = conn.execute(
+            "SELECT id, incident_id, user_id, department_id, district_id, mandal_id, priority, status, is_deleted "
+            "FROM complaints WHERE id = ?",
+            (int(ap["complaint_id"]),),
+        ).fetchone()
+        if comp is None or comp["is_deleted"]:
+            raise ValueError("Associated complaint not found.")
+        _assert_admin_jurisdiction(
+            conn, actor, comp["district_id"], comp["department_id"], mandal_id=comp["mandal_id"]
+        )
+
+        conn.execute(
+            """
+            UPDATE complaint_appeals
+            SET status = ?, decision_note = ?, reviewed_by = ?, reviewed_at = ?
+            WHERE id = ?
+            """,
+            (decision, clean_note, actor["id"], now_str, int(appeal_id)),
+        )
+        new_comp_status = "Reopened" if decision == "Upheld_Reopened" else comp["status"]
+        if decision == "Upheld_Reopened":
+            new_due = compute_due_at(conn, comp["department_id"], comp["priority"], now_dt)
+            conn.execute(
+                """
+                UPDATE complaints
+                SET status = 'Reopened', assigned_to = NULL, assigned_by = NULL,
+                    due_at = ?, reopen_count = COALESCE(reopen_count, 0) + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_due, now_str, int(comp["id"])),
+            )
+        conn.execute(
+            """
+            INSERT INTO complaint_updates
+                (complaint_id, employee_id, actor_label, field_name,
+                 old_status, new_status, old_value, new_value, source, remark, created_at)
+            VALUES (?, ?, ?, 'appeal_decision', ?, ?, 'Appeal Pending', ?, 'admin_override', ?, ?)
+            """,
+            (
+                int(comp["id"]),
+                actor["id"],
+                actor.get("username", ""),
+                comp["status"],
+                new_comp_status,
+                decision,
+                clean_note,
+                now_str,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_logs
+                (actor_id, actor, action, target_type, target_id, old_value, new_value, reason, created_at)
+            VALUES (?, ?, 'DECIDE_APPEAL', 'complaint_appeal', ?, 'Pending', ?, ?, ?)
+            """,
+            (actor["id"], actor.get("username", ""), str(appeal_id), decision, clean_note, now_str),
+        )
+        row = conn.execute("SELECT * FROM complaint_appeals WHERE id = ?", (int(appeal_id),)).fetchone()
+
+    from notifications.service import emit_complaint_event
+    emit_complaint_event(
+        "complaint_appeal",
+        int(comp["id"]),
+        status_label=new_comp_status,
+        detail_note=f"Appeal {decision}: {clean_note}",
+    )
+    return dict(row)

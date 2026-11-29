@@ -464,6 +464,13 @@ def emit_complaint_event(
                 f"Ticket #{inc} was transferred to {comp['department_name']}.",
                 "user",
             ))
+        elif event_type == "complaint_appeal":
+            targets.append((
+                reporter_id,
+                f"Appeal Decision Update: #{inc}",
+                f"Your appeal for ticket #{inc} resulted in status '{st_lbl}'. {detail_note}".strip(),
+                "user",
+            ))
 
         seen_uid: set[int | None] = set()
         for uid, t_str, msg_str, role_lbl in targets:

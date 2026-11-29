@@ -955,6 +955,42 @@ def _render_admin_oversight_tab(user: dict) -> None:
         st.markdown("#### Governance & Staff Lifecycle Audit Log")
         st.dataframe(pd.DataFrame(sys_audits), width="stretch", hide_index=True)
 
+    from core.complaints import decide_complaint_appeal, get_appeals_for_district
+
+    st.markdown("---")
+    st.markdown("### Citizen Appeals Queue")
+    appeals = get_appeals_for_district(user, status_filter="Pending")
+    if appeals:
+        for ap in appeals:
+            with st.expander(f"Appeal #{ap['id']} — Ticket #{ap['incident_id']} ({ap['district_name']})", expanded=True):
+                st.write(f"**Citizen:** {ap['citizen_username']} | **Submitted:** {ap['created_at']} UTC")
+                st.write(f"**Appeal Reason:** {ap['reason']}")
+                if user.get("role") == "super_admin":
+                    dec_note = st.text_input(
+                        "Decision Note (min 5 chars)",
+                        key=f"sa_ap_note_{ap['id']}",
+                        placeholder="Reason for upholding or rejecting appeal...",
+                    )
+                    ac1, ac2 = st.columns(2)
+                    with ac1:
+                        if st.button("Uphold & Reopen Ticket", key=f"sa_ap_uphold_{ap['id']}", type="primary"):
+                            try:
+                                decide_complaint_appeal(user, ap["id"], "Upheld_Reopened", dec_note.strip())
+                                st.session_state["sa_oversight_flash"] = f"Appeal #{ap['id']} upheld; ticket reopened."
+                                st.rerun()
+                            except (PermissionError, ValueError) as exc:
+                                st.error(str(exc))
+                    with ac2:
+                        if st.button("Reject Appeal", key=f"sa_ap_rej_{ap['id']}"):
+                            try:
+                                decide_complaint_appeal(user, ap["id"], "Rejected", dec_note.strip())
+                                st.session_state["sa_oversight_flash"] = f"Appeal #{ap['id']} rejected."
+                                st.rerun()
+                            except (PermissionError, ValueError) as exc:
+                                st.error(str(exc))
+    else:
+        st.caption("No pending citizen appeals in your scope.")
+
     st.markdown("---")
     st.markdown("### Filtered Audit Log (by Admin / District)")
 

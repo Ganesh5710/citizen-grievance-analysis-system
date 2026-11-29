@@ -145,24 +145,32 @@ def update_sla_policy(
 
 def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
     """
-    Evaluate all open complaints for SLA breach escalations (Level 1 / Level 2)
-    and auto-close Resolved complaints older than 7 days without citizen feedback.
+    Evaluate all active open complaints (excluding 'Paused', 'Resolved', 'Closed', 'Withdrawn')
+    using the 4-tier vacancy-skipping escalation chain:
+      - > 0h overdue  -> Level 1 (mandal admin -> district super_admin -> state_head)
+      - > 24h overdue -> Level 2 (district super_admin -> state_head)
+      - > 48h overdue -> Level 3 (state_head)
+    Also auto-closes Resolved complaints older than 7 days without feedback.
     Every automated change writes an audit row with actor = 'system'.
     """
+    from core.auth import _find_next_active_supervisor_ids, _insert_staff_notification_in_conn
+
     now_dt = _utc_now(now)
     now_str = _fmt_dt(now_dt)
     escalated_1 = 0
     escalated_2 = 0
+    escalated_3 = 0
     auto_closed = 0
     escalated_events: list[tuple[int, int]] = []
 
     with closing(_db.get_connection()) as conn, conn:
         open_rows = conn.execute(
             """
-            SELECT id, status, due_at, escalation_level
+            SELECT id, incident_id, status, due_at, escalation_level, district_id, mandal_id
             FROM complaints
             WHERE is_deleted = 0
-              AND status NOT IN ('Resolved', 'Closed')
+              AND status NOT IN ('Paused', 'Resolved', 'Closed', 'Withdrawn')
+              AND sla_paused_at IS NULL
               AND due_at IS NOT NULL
             """
         ).fetchall()
@@ -172,7 +180,9 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
             if due_dt is None:
                 continue
             overdue_secs = (now_dt - due_dt).total_seconds()
-            if overdue_secs > 24 * 3600:
+            if overdue_secs > 48 * 3600:
+                target_level = 3
+            elif overdue_secs > 24 * 3600:
                 target_level = 2
             elif overdue_secs > 0:
                 target_level = 1
@@ -181,6 +191,14 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
 
             current_level = int(r["escalation_level"] or 0)
             if target_level > current_level:
+                min_role = {1: "admin", 2: "super_admin", 3: "state_head"}.get(target_level, "admin")
+                targets = _find_next_active_supervisor_ids(
+                    conn,
+                    district_id=r["district_id"],
+                    mandal_id=r["mandal_id"],
+                    min_role=min_role,
+                )
+                target_tier_lbl = targets[0]["role"] if targets else min_role
                 conn.execute(
                     "UPDATE complaints SET escalation_level = ?, updated_at = ? WHERE id = ?",
                     (target_level, now_str, r["id"]),
@@ -199,14 +217,26 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
                         r["status"],
                         f"Level {current_level}",
                         f"Level {target_level}",
-                        f"Escalated to Level {target_level} ({hours_over}h overdue)",
+                        f"Escalated to Level {target_level} -> {target_tier_lbl} ({hours_over}h overdue)",
                         now_str,
                     ),
                 )
+                for tgt in targets:
+                    _insert_staff_notification_in_conn(
+                        conn,
+                        user_id=tgt["id"],
+                        target_role=tgt["role"],
+                        title=f"SLA Level {target_level} Escalation: #{r['incident_id']}",
+                        message=f"Ticket #{r['incident_id']} is {hours_over}h overdue (routed to {tgt['role']}).",
+                        event_type="complaint_escalated",
+                        now_str=now_str,
+                    )
                 if target_level == 1:
                     escalated_1 += 1
                 elif target_level == 2:
                     escalated_2 += 1
+                elif target_level == 3:
+                    escalated_3 += 1
                 escalated_events.append((int(r["id"]), target_level))
 
         resolved_rows = conn.execute(
@@ -252,6 +282,7 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
     return {
         "escalated_to_1": escalated_1,
         "escalated_to_2": escalated_2,
+        "escalated_to_3": escalated_3,
         "auto_closed":    auto_closed,
     }
 
@@ -325,7 +356,8 @@ def run_priority_aging_check(now: datetime | None = None) -> dict[str, int]:
             SELECT id, department_id, priority, status, created_at
             FROM complaints
             WHERE is_deleted = 0
-              AND status NOT IN ('Resolved', 'Closed')
+              AND status NOT IN ('Paused', 'Resolved', 'Closed', 'Withdrawn')
+              AND sla_paused_at IS NULL
               AND priority IN ('Low', 'Medium')
             """
         ).fetchall()

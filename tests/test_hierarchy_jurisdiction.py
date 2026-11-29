@@ -101,6 +101,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
 
         cls.load_summary = loc_mod.load_locations_from_csv(cls.sample_csv)
 
+        cls.statehead = auth_mod.login("statehead", "SeedTest@123")
         cls.superadmin = auth_mod.login("superadmin", "SeedTest@123")
         assert cls.superadmin is not None
 
@@ -418,7 +419,7 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
         refreshed = comp_mod.get_complaint_detail(self.superadmin, stale["id"])
         self.assertEqual(refreshed["unassigned_escalated"], 1)
 
-        notifs = ov_mod.get_super_admin_notifications(self.superadmin, unread_only=True)
+        notifs = ov_mod.get_super_admin_notifications(self.statehead, unread_only=True)
         matching = [n for n in notifs if n["complaint_id"] == stale["id"]]
         self.assertEqual(len(matching), 1)
 
@@ -426,8 +427,8 @@ class TestHierarchyAndJurisdiction(unittest.TestCase):
         escalated_2 = ov_mod.run_unassigned_escalation_check(now=now_dt, threshold_hours=4)
         self.assertFalse(any(item["complaint_id"] == stale["id"] for item in escalated_2))
 
-        ov_mod.mark_notification_read(self.superadmin, matching[0]["id"])
-        after_read = ov_mod.get_super_admin_notifications(self.superadmin, unread_only=True)
+        ov_mod.mark_notification_read(self.statehead, matching[0]["id"])
+        after_read = ov_mod.get_super_admin_notifications(self.statehead, unread_only=True)
         self.assertFalse(any(n["id"] == matching[0]["id"] for n in after_read))
 
     def test_06_deactivate_admin_returns_open_complaints_and_preserves_history(self):
