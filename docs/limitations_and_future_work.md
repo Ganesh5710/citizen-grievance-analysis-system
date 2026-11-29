@@ -1,24 +1,20 @@
 # System Limitations & Future Work
 
-An honest technical appraisal of current constraints and planned next steps:
+An honest technical appraisal of current scope boundaries and next engineering steps:
 
-## 1. Synthetic Training Data vs Real Historical Corpus
-- The offline classifier (`LinearSVC_Calibrated` for Department and `LinearSVC_Calibrated` + rules for Priority) is trained on `data/synthetic_complaints.csv` (8,700 synthetic records grouped by `template_group` under `StratifiedGroupKFold`) and validated against 339 hand-crafted `tests/gold_priority_cases.csv` cases.
-- **Limitation:** Real municipal grievance text contains regional slang, abbreviations, and noisy voice-to-text phrasing outside synthetic templates.
-- **Mitigation & Future Work:** The ML Review Queue continuously logs human Admin overrides so candidate models can be retrained exclusively on verified production tickets once sufficient real volume accumulates.
+## 1. Database Testing Environments
+- **Current Scope:** All 98 automated `unittest` cases execute locally against isolated temporary SQLite WAL databases. PostgreSQL SQL/DML/DDL translation (`INSERT OR IGNORE -> ON CONFLICT DO NOTHING`, `_DualRow`, pooled SQLAlchemy engine, `PRAGMA` interception) is covered by unit tests and a live PostgreSQL 16 smoke job in `.github/workflows/ci.yml` (`init_db()`, `get_health_status()`, `scripts/run_escalations.py`).
+- **Future Work:** Add Alembic versioned migrations for zero-downtime PostgreSQL schema upgrades and run the entire unittest suite directly against PostgreSQL in CI.
 
-## 2. SQLite Concurrency vs Live PostgreSQL Testing
-- **Limitation:** Local validation ran against SQLite in `WAL` mode (`busy_timeout=5000`), which serializes concurrent write transactions inside one OS node. While `core/database.py` now includes a unified `DATABASE_URL` abstraction (`PostgresConnectionAdapter` with SQL placeholder and DDL translation), no external PostgreSQL server process was spun up locally during automated testing.
-- **Future Work:** Run full integration tests against live PostgreSQL 16 in CI (using the service defined in `docker-compose.yml`), add Alembic schema migrations, and use `pg_dump` backups for production multi-worker clusters.
+## 2. Citizen Assistant Chatbot & Multilingual Translations
+- **Current Scope:** `core/chatbot.py` uses a deterministic, rule-based engine grounded strictly in the logged-in citizen's own complaints and SLA/appeal policies (`ENABLE_LLM_CHATBOT` flag off by default). Similarly, when offline without cached sentence-transformers or cloud translation keys, duplicate detection falls back to TF-IDF cosine similarity and original text is preserved.
+- **Future Work:** Enable optional sandboxed Vertex/Gemini summarization behind `ENABLE_LLM_CHATBOT=1` with strict citation checking and cached bilingual UI translations.
 
-## 3. Offline Embedding & Translation Fallbacks
-- **Limitation:** When `sentence-transformers` is absent (offline environment without `paraphrase-multilingual-MiniLM-L12-v2` cached weights), duplicate detection falls back gracefully to character/word TF-IDF cosine similarity (`tfidf_fallback`), which handles English and transliterated overlap strongly but has lower cross-script semantic recall (e.g., Telugu script matched against English description).
-- **Future Work:** Pre-bundle quantized ONNX multilingual embeddings inside the Docker image for air-gapped cross-lingual semantic matching, plus a dedicated UI localization switcher (`hi`/`te`) using pre-reviewed resource strings and an automated "Show Original" staff translation toggle (using `langdetect`/`deep_translator`).
+## 3. Cloud Storage (`STORAGE_BACKEND=gcs`) Offline Fallback
+- **Current Scope:** Image uploads support `local`, `db` (`BYTEA`/`BLOB`), and `gcs`. When Google Cloud Storage credentials/bucket are absent locally, uploads fall back safely to database byte storage without crashing (`tests/test_phase4_workflow_gaps.py`). Live GCS object ACLs and lifecycle rules must be verified in staging before enabling `STORAGE_BACKEND=gcs`.
 
-## 4. India Post Pincode-to-Area Granularity
-- **Limitation:** In `data/india_post_pincodes_ap.csv` (`data.gov.in`, 10,681 rows across 26 AP districts), one 6-digit pincode often spans multiple post offices/villages, and the public CSV omits a `mandal` column.
-- **Mitigation:** Pincode lookup populates State and District automatically and asks the citizen to confirm the specific Area/Village, using optional map coordinates or area centroids when GPS pins are omitted. Future integration with official LGD (Local Government Directory) mandal-village shapefiles will fill the optional `mandals` tier cleanly.
+## 4. Synthetic Classifier Corpus vs Live Municipal Grievances
+- **Current Scope:** `ml/` models are trained on `data/synthetic_complaints.csv` + `tests/gold_priority_cases.csv`. Human override feedback logged through the Review Queue enables controlled retraining by the **State Head** once production ticket volume accumulates.
 
-## 5. Concurrent HTTP Load Execution & Additional Future Signals
-- **Limitation:** While SQLite 10,500-row database benchmarks ran directly (`6.46 ms` indexed pagination), headless multi-user HTTP load testing via `scripts/load_test.py` (`locust`) was authored but not executed against a running multi-replica server in this session.
-- **Future Work:** Execute Locust suites against staging containers, add lightweight computer-vision verification on uploaded civic photos (pothole/garbage/wire relevance check), and surface urgency/distress sentiment signals inside the Admin triage queue.
+## 5. Location Data Completeness
+- **Current Scope:** `scripts/load_locations.py` ingests official India Post (`data.gov.in`) and LGD AP village datasets idempotently; where an optional sub-level row lacks an LGD village mapping, Area remains selectable under its parent district/mandal cleanly.

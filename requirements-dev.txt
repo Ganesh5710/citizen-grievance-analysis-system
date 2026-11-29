@@ -1,0 +1,5 @@
+# ── Dev / CI-only dependencies (do NOT deploy to Streamlit Cloud) ────────────
+-r requirements.txt
+ruff>=0.4.0
+pytest>=8.0.0
+locust>=2.25.0

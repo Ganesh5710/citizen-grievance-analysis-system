@@ -1,35 +1,32 @@
-# 5-Minute Live Demonstration Script
+# Live Demonstration Script
 
-**Total Runtime:** ~5 minutes  
-**Objective:** Demonstrate security enforcement, Andhra Pradesh jurisdiction workflow, multilingual duration-aware AI triage, analytics, and citizen transparency end-to-end.
+**Objective:** Walk through the 5-tier AP governance workflow, Email OTP identity, structured address & DIGIPIN intake, SLA pause/escalations, Citizen Assistant, and analytics dashboards.
 
-## Minute 0:00 – 0:45 | Public Entry, Transparency & Health Check
-1. Open `http://localhost:8501/?health=1` briefly to show live database/ML/upload health verification, then return to `http://localhost:8501`.
-2. Show the **Public Transparency** tab: district aggregation automatically suppresses districts with `< 5` complaints (`zero PII`).
-3. Switch to **Sign Up** (note optional arithmetic CAPTCHA and Citizen-only role creation) and demonstrate **Track Ticket (Public Status)** requiring `Ticket ID + last 4 digits of contact`.
+## 1. Initial Bootstrap & Public Views
+1. Inspect `http://localhost:8501/?health=1` to confirm live DB backend status (`sqlite` or `postgres`), ML fallback/active status, and uploads directory health.
+2. On the landing page:
+   - **Public District & Area Transparency**: Aggregated statistics automatically suppress any district or area with `< 5` complaints (zero PII).
+   - **Public Ticket Lookup**: Verify any Ticket ID (`CIV-...`) using the **first 3 characters of the registered email** OR **last 4 digits of the registered mobile**.
+   - **Sign Up**: Email + E.164 Indian mobile normalization (`+91XXXXXXXXXX`) + 6-digit Email OTP verification.
 
-## Minute 0:45 – 2:00 | Citizen Intake, Duplicate Cluster & Multilingual AI Triage
-1. Log in as a Citizen (`p_citizen`). Select **Water** department.
-2. Enter AP pincode `522002` — district (`Guntur`) and areas auto-populate from the official `data.gov.in` India Post dataset.
-3. Submit an issue such as *"Drinking water pipeline leaking outside school since 3 days"*:
-   - Point out the immediate **Nearby Similar Complaints (300m radius)** duplicate check option to **Support Existing**.
-   - Proceed with submission to show **detected Medium priority (`>= 24h` rule for Water)**, **estimated resolution time**, EXIF/GPS photo scrubbing notice, and generated **QR Code + Tracking Link**.
-4. Also demonstrate uploading/typing a short Telugu phrase (`"గత వారం రోజులుగా నీరు రావడం లేదు"`) showing deterministic duration recognition (`1 week -> High`).
+## 2. State Head -> Super Admin -> Mandal Admin -> Employee Hierarchy
+1. Log in as **State Head** (`?setup_token=...` bootstrapped via `scripts/seed_production.py`):
+   - Inspect **State District Ranking**, District backlog Plotly bar charts, open vacancies, Priority Rules YAML editor, and ML model governance.
+   - Invite a District **Super Admin** via a 48-hour single-use invite token.
+2. Log in as District **Super Admin** (email OTP step):
+   - Note global Priority Rules / ML models are view-only and complaints are isolated to their district.
+   - Inspect **Mandal / Urban Body Ranking**, email quota meter, and invite a **Mandal Admin**.
+3. Log in as **Mandal Admin**:
+   - Configure **Village Coverage** workload tiers (`small`/`medium`/`large`) and invite field **Employees** covering specific towns/villages.
 
-## Minute 2:00 – 3:00 | District Admin Workflow & Operational Analytics
-1. Log in as a District Admin (`adm_guntur`). Open **Assigned Queue**:
-   - Confirm complaints arrive as **Awaiting Assignment** (no silent auto-assign bypass) with a **Suggested Employee** chip showing current workload.
-   - Assign the ticket to an active Water officer in Guntur.
-2. Briefly inspect **ML & Moderation Review Queue** (showing low-confidence or suspected spam tickets), **Transfer Department**, and **Internal Staff Notes** (confidential from citizens).
-3. Open **Forecast and Predictions** to show the 4-week volume forecast (`SARIMA` vs Seasonal-Naive) and rolling spike anomaly status, and trigger an **Excel (`.xlsx`) / PDF / Audit CSV** export from **Performance Metrics**.
+## 3. Citizen Complaint Flow & Chatbot Assistant
+1. Log in as Citizen -> **Submit Complaint**:
+   - Choose Department, enter AP pincode (e.g., `522503`), select District/Mandal/Town-Village/Area + optional DIGIPIN, enter duration text (e.g., *"Water pipe leaking for 3 days"*).
+   - Submit -> receive Ticket ID + scannable QR code + Track URL.
+2. Open **My Complaints** (`30s` live auto-refreshing status counts) and **Citizen Assistant** tab:
+   - Ask *"What is the status of CIV-...?"*, *"When is my SLA due?"*, or *"How do I appeal?"*
 
-## Minute 3:00 – 4:00 | Employee Execution & Citizen Reopen / Confirmation
-1. Log in as the assigned Guntur Water officer (`emp_water`):
-   - Note that unrelated district/department tickets and department/priority fields are inaccessible (`PermissionError` in service layer).
-   - Click **Accept Task**, attach an `"after"` repair photo + closing remark (`>= 10` chars), and mark **Resolved**.
-2. Switch back to Citizen (**My Complaints**) -> submit 5-star confirmation (**Confirm resolved** -> `Closed`), OR demonstrate **Not resolved** -> `Reopened` + recalculated SLA.
-
-## Minute 4:00 – 5:00 | Super Admin Oversight, Rules & Engineering Evidence
-1. Log in as **Super Admin** (`superadmin`).
-2. Walk through **Admin Oversight KPIs** (unassigned >4h alerts, district handoff), **SLA Settings**, **Priority Rules** YAML editor (with live audit log), and **ML Model Management** (versioned candidate evaluation, never auto-promoted).
-3. Summarize test verification (`python -m unittest discover -s tests -v` — 64 automated unit/security tests, `ruff check` passing, and `scripts/benchmark_10k.py` 10,500-row timings).
+## 4. Field Resolution, SLA Pause, Escalation & Appeal
+1. Mandal Admin inspects suggested employees (same-village first, then cross-village inside mandal), assigns or pauses/resumes SLA (`Paused` timer excludes paused duration), and can bulk-assign/close with canned remarks.
+2. Employee accepts task, uploads after-repair photo (EXIF/GPS stripped), and resolves (`>= 10` char remark).
+3. Citizen reviews **Resolved** ticket -> confirms closure (`Closed`) and optionally files a **one-time Appeal** to the District Super Admin.
