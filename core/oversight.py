@@ -355,3 +355,171 @@ def get_audit_logs_filtered(
             params,
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_district_ranking_metrics(
+    actor: dict | None,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Phase 6 State Head analytics: rank active districts by volume, overdue count,
+    SLA compliance %, average resolution hours, active Super Admins & vacant mandals.
+    """
+    require(actor, "view_admin_oversight")
+    now_dt = _utc_now(now)
+    with closing(_db.get_connection()) as conn:
+        dists = conn.execute("SELECT id, name FROM districts WHERE COALESCE(is_active, 1) = 1 ORDER BY name").fetchall()
+        comps = conn.execute(
+            """
+            SELECT district_id, status, due_at, created_at, resolved_at
+            FROM complaints WHERE is_deleted = 0 AND district_id IS NOT NULL
+            """
+        ).fetchall()
+        sa_rows = conn.execute(
+            "SELECT district_id, COUNT(*) AS cnt FROM users WHERE role = 'super_admin' AND is_active = 1 AND district_id IS NOT NULL GROUP BY district_id"
+        ).fetchall()
+        vac_m = conn.execute(
+            """
+            SELECT m.district_id, COUNT(*) AS cnt
+            FROM mandals m
+            WHERE COALESCE(m.is_active, 1) = 1
+              AND NOT EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.is_active = 1 AND u.mandal_id = m.id)
+            GROUP BY m.district_id
+            """
+        ).fetchall()
+
+    sa_map = {int(r["district_id"]): int(r["cnt"]) for r in sa_rows}
+    vm_map = {int(r["district_id"]): int(r["cnt"]) for r in vac_m}
+    comp_by_dist: dict[int, list] = {}
+    for c in comps:
+        comp_by_dist.setdefault(int(c["district_id"]), []).append(c)
+
+    out: list[dict[str, Any]] = []
+    for d in dists:
+        did = int(d["id"])
+        rows = comp_by_dist.get(did, [])
+        total = len(rows)
+        open_c = 0
+        overdue = 0
+        within_sla = 0
+        sla_eval = 0
+        res_hrs: list[float] = []
+        for c in rows:
+            st = c["status"]
+            due_dt = parse_utc(c["due_at"])
+            cdt = parse_utc(c["created_at"])
+            rdt = parse_utc(c["resolved_at"])
+            if st not in ("Resolved", "Closed", "Withdrawn"):
+                open_c += 1
+                if st != "Paused" and due_dt is not None and now_dt > due_dt:
+                    overdue += 1
+            elif st in ("Resolved", "Closed") and cdt is not None and rdt is not None:
+                res_hrs.append(max(0.0, (rdt - cdt).total_seconds() / 3600.0))
+                if due_dt is not None:
+                    sla_eval += 1
+                    if rdt <= due_dt:
+                        within_sla += 1
+        sla_pct = round((within_sla / sla_eval) * 100.0, 1) if sla_eval > 0 else 100.0
+        out.append({
+            "district_id": did,
+            "district": d["name"],
+            "total": total,
+            "open": open_c,
+            "overdue": overdue,
+            "sla_compliance_pct": sla_pct,
+            "avg_resolution_hours": round(sum(res_hrs) / len(res_hrs), 1) if res_hrs else None,
+            "active_super_admins": sa_map.get(did, 0),
+            "vacant_mandals": vm_map.get(did, 0),
+        })
+    out.sort(key=lambda r: (-r["overdue"], -r["total"], r["district"]))
+    return out
+
+
+def get_mandal_ranking_metrics(
+    actor: dict | None,
+    *,
+    district_id: int | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Phase 6 District Super Admin analytics: rank mandals inside actor's district (or specified district)
+    by backlog, overdue rate, SLA compliance %, active Mandal Admins & active Employees.
+    """
+    require(actor, "view_admin_oversight")
+    eff_dist = (
+        int(actor["district_id"])
+        if actor.get("role") == "super_admin" and actor.get("district_id") is not None
+        else district_id
+    )
+    now_dt = _utc_now(now)
+    with closing(_db.get_connection()) as conn:
+        m_clause = "WHERE COALESCE(m.is_active, 1) = 1"
+        m_params: list[Any] = []
+        if eff_dist is not None:
+            m_clause += " AND m.district_id = ?"
+            m_params.append(int(eff_dist))
+        mandals = conn.execute(
+            f"SELECT m.id, m.name, m.district_id, d.name AS district_name "
+            f"FROM mandals m JOIN districts d ON d.id = m.district_id {m_clause} ORDER BY d.name, m.name",
+            tuple(m_params),
+        ).fetchall()
+        c_clause = "WHERE is_deleted = 0 AND mandal_id IS NOT NULL"
+        c_params: list[Any] = []
+        if eff_dist is not None:
+            c_clause += " AND district_id = ?"
+            c_params.append(int(eff_dist))
+        comps = conn.execute(
+            f"SELECT mandal_id, status, due_at, created_at, resolved_at FROM complaints {c_clause}",
+            tuple(c_params),
+        ).fetchall()
+        staff = conn.execute(
+            "SELECT mandal_id, role, COUNT(*) AS cnt FROM users WHERE is_active = 1 AND mandal_id IS NOT NULL GROUP BY mandal_id, role"
+        ).fetchall()
+
+    adm_cnt: dict[int, int] = {}
+    emp_cnt: dict[int, int] = {}
+    for s in staff:
+        mid = int(s["mandal_id"])
+        if s["role"] == "admin":
+            adm_cnt[mid] = int(s["cnt"])
+        elif s["role"] == "employee":
+            emp_cnt[mid] = int(s["cnt"])
+    comp_by_m: dict[int, list] = {}
+    for c in comps:
+        comp_by_m.setdefault(int(c["mandal_id"]), []).append(c)
+
+    out: list[dict[str, Any]] = []
+    for m in mandals:
+        mid = int(m["id"])
+        rows = comp_by_m.get(mid, [])
+        total = len(rows)
+        open_c = 0
+        overdue = 0
+        within_sla = 0
+        sla_eval = 0
+        for c in rows:
+            st = c["status"]
+            due_dt = parse_utc(c["due_at"])
+            rdt = parse_utc(c["resolved_at"])
+            if st not in ("Resolved", "Closed", "Withdrawn"):
+                open_c += 1
+                if st != "Paused" and due_dt is not None and now_dt > due_dt:
+                    overdue += 1
+            elif st in ("Resolved", "Closed") and rdt is not None and due_dt is not None:
+                sla_eval += 1
+                if rdt <= due_dt:
+                    within_sla += 1
+        out.append({
+            "mandal_id": mid,
+            "mandal": m["name"],
+            "district": m["district_name"],
+            "total": total,
+            "open": open_c,
+            "overdue": overdue,
+            "sla_compliance_pct": round((within_sla / sla_eval) * 100.0, 1) if sla_eval > 0 else 100.0,
+            "active_admins": adm_cnt.get(mid, 0),
+            "active_employees": emp_cnt.get(mid, 0),
+        })
+    out.sort(key=lambda r: (-r["overdue"], -r["total"], r["mandal"]))
+    return out

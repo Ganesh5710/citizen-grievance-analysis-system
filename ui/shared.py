@@ -1132,6 +1132,28 @@ def _render_hotspot_map(complaints: list[dict], key_prefix: str) -> None:
         )
 
 
+@st.fragment(run_every=30)
+def _render_live_staff_kpi_strip(user: dict) -> None:
+    """Auto-refreshing read-only KPI summary (forms and filters stay outside this fragment)."""
+    try:
+        fresh = get_complaints(user)
+    except Exception:
+        return
+    total = len(fresh)
+    awaiting = sum(1 for c in fresh if c.get("status") in ("Awaiting Assignment", "Submitted", "Pending"))
+    high_priority = sum(1 for c in fresh if c.get("priority") == "High")
+    overdue_cnt = sum(1 for c in fresh if c.get("is_overdue"))
+    resolved = sum(1 for c in fresh if c.get("status") in ("Resolved", "Closed"))
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric("Total Complaints", total)
+    col2.metric("Awaiting / Pending", awaiting)
+    col3.metric("High Priority", high_priority)
+    col4.metric("Overdue", overdue_cnt)
+    col5.metric("Resolved / Closed", resolved)
+    st.caption("Live KPI summary refreshes automatically every 30 seconds.")
+
+
 def render_staff_dashboard(user: dict, key_prefix: str) -> None:
     """
     Shared complaint dashboard for Employee, Admin, and Super Admin.
@@ -1178,20 +1200,10 @@ def render_staff_dashboard(user: dict, key_prefix: str) -> None:
             f"{own_perf['avg_rating']}/5" if own_perf["avg_rating"] is not None else "N/A",
         )
 
-    # KPIs
+    # KPIs (auto-refreshed in isolated fragment without disturbing inputs/filters below)
     st.markdown("### Dashboard Overview")
     total = len(complaints)
-    awaiting = sum(1 for c in complaints if c.get("status") in ("Awaiting Assignment", "Submitted", "Pending"))
-    high_priority = sum(1 for c in complaints if c.get("priority") == "High")
-    overdue_cnt = sum(1 for c in complaints if c.get("is_overdue"))
-    resolved = sum(1 for c in complaints if c.get("status") in ("Resolved", "Closed"))
-
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Total Complaints", total)
-    col2.metric("Awaiting / Pending", awaiting)
-    col3.metric("High Priority", high_priority)
-    col4.metric("Overdue", overdue_cnt)
-    col5.metric("Resolved / Closed", resolved)
+    _render_live_staff_kpi_strip(user)
 
     _render_analytics_charts(complaints)
 

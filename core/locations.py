@@ -710,15 +710,20 @@ def get_mandals(district_id: int, active_only: bool = True) -> list[dict]:
 
 
 def get_towns_villages(
-    district_id: int,
+    district_id: int | None = None,
     mandal_id: int | None = None,
     active_only: bool = True,
 ) -> list[dict]:
-    where = ["district_id = ?"]
-    params: list[Any] = [int(district_id)]
+    where: list[str] = []
+    params: list[Any] = []
+    if district_id is not None:
+        where.append("district_id = ?")
+        params.append(int(district_id))
     if mandal_id is not None:
         where.append("mandal_id = ?")
         params.append(int(mandal_id))
+    if not where:
+        return []
     if active_only:
         where.append("is_active = 1")
     with closing(_db.get_connection()) as conn:

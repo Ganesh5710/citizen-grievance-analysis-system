@@ -791,6 +791,23 @@ def _render_citizen_feedback_section(user: dict, detail: dict) -> None:
                 st.error(str(exc))
 
 
+@st.fragment(run_every=30)
+def _render_live_citizen_summary(user: dict) -> None:
+    """Auto-refreshing citizen KPI summary; complaint selector and forms remain outside."""
+    try:
+        fresh = get_complaints(user)
+    except Exception:
+        return
+    total = len(fresh)
+    pending = sum(1 for c in fresh if c.get("status") in ("Awaiting Assignment", "Submitted", "Pending", "In Progress"))
+    resolved = sum(1 for c in fresh if c.get("status") in ("Resolved", "Closed"))
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Total Submitted", total)
+    col2.metric("Active / Open", pending)
+    col3.metric("Resolved / Closed", resolved)
+    st.caption("Status counts refresh automatically every 30 seconds.")
+
+
 def render_citizen_page(user: dict) -> None:
     display_name = html.escape(str(user.get("full_name", user.get("username", "Citizen"))))
     render_html(
@@ -860,14 +877,7 @@ def render_citizen_page(user: dict) -> None:
             st.info("You have not submitted any complaints yet. Use the Submit Complaint tab to get started.")
             return
 
-        total = len(complaints)
-        pending = sum(1 for c in complaints if c.get("status") == "Pending")
-        resolved = sum(1 for c in complaints if c.get("status") in ("Resolved", "Closed"))
-
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Total Submitted", total)
-        col2.metric("Pending", pending)
-        col3.metric("Resolved / Closed", resolved)
+        _render_live_citizen_summary(user)
 
         st.markdown("---")
         st.dataframe(build_complaints_df(complaints), width="stretch", hide_index=True)

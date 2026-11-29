@@ -350,6 +350,32 @@ def render_auth_page() -> None:
             else:
                 st.info("No district currently meets the minimum aggregation threshold of 5 complaints.")
 
+            from core.analytics_geo import get_public_transparency_by_area
+
+            area_pub = get_public_transparency_by_area()
+            st.markdown("---")
+            st.markdown("#### Per-Ward / Area Transparency (Threshold >= 5 Complaints)")
+            st.caption(
+                f"Visible areas: {len(area_pub['visible_areas'])} | "
+                f"Suppressed small areas (< 5): {area_pub['suppressed_groups_count']}"
+            )
+            if area_pub["visible_areas"]:
+                st.dataframe(
+                    pd.DataFrame([
+                        {
+                            "District": a["district"],
+                            "Area / Ward": a["area"],
+                            "Total": a["total"],
+                            "In Progress": a["in_progress"],
+                            "Resolved / Closed": a["resolved"],
+                            "Resolution Rate (%)": a["resolution_rate_pct"],
+                        }
+                        for a in area_pub["visible_areas"]
+                    ]),
+                    width="stretch",
+                    hide_index=True,
+                )
+
         with tab_privacy:
             st.markdown(get_privacy_notice_markdown())
 

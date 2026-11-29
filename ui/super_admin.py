@@ -12,6 +12,7 @@ Super Admin control panel:
 import html
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 from core.auth import (
@@ -48,6 +49,8 @@ from core.moderation import get_moderation_audit_logs, lift_spam_block
 from core.oversight import (
     get_admin_oversight_metrics,
     get_audit_logs_filtered,
+    get_district_ranking_metrics,
+    get_mandal_ranking_metrics,
     get_super_admin_notifications,
     mark_all_notifications_read,
     mark_notification_read,
@@ -893,6 +896,71 @@ def _render_admin_oversight_tab(user: dict) -> None:
         )
     else:
         st.info("No admin accounts found.")
+
+    if user.get("role") == "state_head":
+        st.markdown("---")
+        st.markdown("### State District Ranking")
+        dist_rank = get_district_ranking_metrics(user)
+        if dist_rank:
+            dr_df = pd.DataFrame([
+                {
+                    "District": r["district"],
+                    "Total": r["total"],
+                    "Open": r["open"],
+                    "Overdue": r["overdue"],
+                    "SLA Compliance (%)": r["sla_compliance_pct"],
+                    "Avg Resolution (h)": r["avg_resolution_hours"],
+                    "Active Super Admins": r["active_super_admins"],
+                    "Vacant Mandals": r["vacant_mandals"],
+                }
+                for r in dist_rank
+            ])
+            st.dataframe(dr_df, width="stretch", hide_index=True)
+            top_dr = dr_df[dr_df["Total"] > 0]
+            if not top_dr.empty:
+                fig_d = px.bar(
+                    top_dr.head(20),
+                    x="District",
+                    y=["Overdue", "Open"],
+                    barmode="group",
+                    title="District Open vs Overdue Backlog",
+                )
+                fig_d.update_layout(height=320, margin={"t": 40, "b": 10, "l": 10, "r": 10})
+                st.plotly_chart(fig_d, width="stretch", theme="streamlit")
+        else:
+            st.info("No active districts found.")
+
+    st.markdown("---")
+    st.markdown("### Mandal / Urban Body Ranking")
+    mandal_rank = get_mandal_ranking_metrics(user)
+    if mandal_rank:
+        mr_df = pd.DataFrame([
+            {
+                "District": r["district"],
+                "Mandal": r["mandal"],
+                "Total": r["total"],
+                "Open": r["open"],
+                "Overdue": r["overdue"],
+                "SLA Compliance (%)": r["sla_compliance_pct"],
+                "Active Admins": r["active_admins"],
+                "Active Employees": r["active_employees"],
+            }
+            for r in mandal_rank
+        ])
+        st.dataframe(mr_df, width="stretch", hide_index=True)
+        mr_active = mr_df[mr_df["Total"] > 0]
+        if not mr_active.empty:
+            fig_m = px.bar(
+                mr_active.head(25),
+                x="Mandal",
+                y="SLA Compliance (%)",
+                color="District",
+                title="Mandal SLA Compliance (%)",
+            )
+            fig_m.update_layout(height=300, margin={"t": 40, "b": 10, "l": 10, "r": 10})
+            st.plotly_chart(fig_m, width="stretch", theme="streamlit")
+    else:
+        st.info("No mandals found in scope.")
 
     st.markdown("---")
     st.markdown("### Reassign District Jurisdiction to Another Admin")

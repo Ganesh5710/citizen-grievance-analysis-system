@@ -11,6 +11,53 @@ from typing import Any
 
 import core.database as _db
 from core.permissions import require
+from core.sla import parse_utc
+
+
+def _bucket_stats(rows: list[Any], key_fn) -> tuple[list[dict[str, Any]], int]:
+    buckets: dict[Any, dict[str, Any]] = {}
+    for r in rows:
+        key = key_fn(r)
+        b = buckets.setdefault(key, {
+            "total": 0,
+            "resolved": 0,
+            "awaiting_assignment": 0,
+            "in_progress": 0,
+            "res_hours": [],
+        })
+        b["total"] += 1
+        st = r["status"]
+        if st in ("Resolved", "Closed"):
+            b["resolved"] += 1
+        elif st in ("Submitted", "Awaiting Assignment", "Pending"):
+            b["awaiting_assignment"] += 1
+        elif st in ("Assigned", "In Progress", "Reopened", "Paused"):
+            b["in_progress"] += 1
+        if r["resolved_at"] and r["created_at"]:
+            cdt = parse_utc(r["created_at"])
+            rdt = parse_utc(r["resolved_at"])
+            if cdt is not None and rdt is not None and rdt >= cdt:
+                b["res_hours"].append((rdt - cdt).total_seconds() / 3600.0)
+
+    visible: list[dict[str, Any]] = []
+    suppressed = 0
+    for key, b in buckets.items():
+        cnt = b["total"]
+        if cnt < 5:
+            suppressed += 1
+            continue
+        hrs = b["res_hours"]
+        visible.append({
+            "key": key,
+            "total": cnt,
+            "resolved": b["resolved"],
+            "awaiting_assignment": b["awaiting_assignment"],
+            "in_progress": b["in_progress"],
+            "resolution_rate_pct": round((b["resolved"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+            "avg_resolution_hours": round(sum(hrs) / len(hrs), 1) if hrs else None,
+        })
+    visible.sort(key=lambda x: (-x["total"], str(x["key"])))
+    return visible, suppressed
 
 
 def filter_complaints_by_location(
@@ -85,55 +132,74 @@ def get_public_transparency_by_district(actor: dict | None = None) -> dict[str, 
     """
     Publicly accessible (view_public_dashboard='*') anonymized summary grouped by district.
     Strictly hides any district group with fewer than 5 complaints (< 5) to protect anonymity.
-    Returns zero PII.
+    Returns zero PII. SQLite & PostgreSQL compatible.
     """
     require(actor, "view_public_dashboard")
     with closing(_db.get_connection()) as conn:
-        total_all = conn.execute(
-            "SELECT COUNT(*) FROM complaints WHERE is_deleted = 0"
-        ).fetchone()[0]
         rows = conn.execute(
             """
             SELECT COALESCE(dist.name, 'Unspecified District') AS district_name,
-                   COUNT(c.id) AS total_count,
-                   SUM(CASE WHEN c.status IN ('Resolved', 'Closed') THEN 1 ELSE 0 END) AS resolved_count,
-                   SUM(CASE WHEN c.status IN ('Submitted', 'Awaiting Assignment', 'Pending') THEN 1 ELSE 0 END) AS awaiting_count,
-                   SUM(CASE WHEN c.status IN ('Assigned', 'In Progress', 'Reopened') THEN 1 ELSE 0 END) AS active_count,
-                   AVG(
-                       CASE WHEN c.resolved_at IS NOT NULL
-                            THEN (julianday(c.resolved_at) - julianday(c.created_at)) * 24.0
-                       END
-                   ) AS avg_resolution_hours
+                   c.status, c.created_at, c.resolved_at
             FROM complaints c
             LEFT JOIN districts dist ON dist.id = c.district_id
             WHERE c.is_deleted = 0
-            GROUP BY COALESCE(dist.name, 'Unspecified District')
-            ORDER BY total_count DESC, district_name ASC
             """
         ).fetchall()
 
-    visible_groups = []
-    suppressed_count = 0
-    for r in rows:
-        cnt = int(r["total_count"] or 0)
-        if cnt < 5:
-            suppressed_count += 1
-            continue
-        res_cnt = int(r["resolved_count"] or 0)
-        visible_groups.append({
-            "district": r["district_name"],
-            "total": cnt,
-            "resolved": res_cnt,
-            "awaiting_assignment": int(r["awaiting_count"] or 0),
-            "in_progress": int(r["active_count"] or 0),
-            "resolution_rate_pct": round((res_cnt / cnt) * 100.0, 1) if cnt > 0 else 0.0,
-            "avg_resolution_hours": round(float(r["avg_resolution_hours"]), 1)
-            if r["avg_resolution_hours"] is not None
-            else None,
-        })
-
+    visible_raw, suppressed_count = _bucket_stats(rows, lambda r: r["district_name"])
+    visible_groups = [
+        {
+            "district": item.pop("key"),
+            **item,
+        }
+        for item in visible_raw
+    ]
     return {
-        "total_complaints": int(total_all),
+        "total_complaints": len(rows),
         "visible_districts": visible_groups,
+        "suppressed_groups_count": suppressed_count,
+    }
+
+
+def get_public_transparency_by_area(
+    actor: dict | None = None,
+    *,
+    district_name: str | None = None,
+) -> dict[str, Any]:
+    """
+    Publicly accessible per-ward/area transparency breakdown.
+    Strictly hides any area/ward with fewer than 5 complaints (< 5); returns zero PII.
+    """
+    require(actor, "view_public_dashboard")
+    with closing(_db.get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT COALESCE(dist.name, 'Unspecified District') AS district_name,
+                   COALESCE(ar.name, COALESCE(tv.name, COALESCE(w.name, 'General Area'))) AS area_label,
+                   c.status, c.created_at, c.resolved_at
+            FROM complaints c
+            LEFT JOIN districts dist ON dist.id = c.district_id
+            LEFT JOIN areas ar ON ar.id = c.area_id
+            LEFT JOIN towns_villages tv ON tv.id = c.town_village_id
+            LEFT JOIN wards w ON w.id = c.ward_id
+            WHERE c.is_deleted = 0
+            """
+        ).fetchall()
+
+    if district_name:
+        rows = [r for r in rows if r["district_name"] == district_name]
+
+    visible_raw, suppressed_count = _bucket_stats(rows, lambda r: (r["district_name"], r["area_label"]))
+    visible_areas = []
+    for item in visible_raw:
+        dist_n, area_n = item.pop("key")
+        visible_areas.append({
+            "district": dist_n,
+            "area": area_n,
+            **item,
+        })
+    return {
+        "total_complaints": len(rows),
+        "visible_areas": visible_areas,
         "suppressed_groups_count": suppressed_count,
     }
