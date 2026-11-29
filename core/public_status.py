@@ -19,7 +19,8 @@ from core.security import sanitize_text
 
 
 _GENERIC_LOOKUP_ERROR = (
-    "No matching complaint found. Please check your Ticket ID and last 4 contact digits/characters."
+    "No matching complaint found. Please check your Ticket ID and verification code "
+    "(first 3 characters of registered email or last 4 digits of mobile)."
 )
 
 
@@ -105,19 +106,15 @@ def _check_and_bump_rate_limit(conn, client_key: str, now_dt: datetime) -> None:
     )
 
 
-def _matches_last4(phone: str | None, email: str | None, last4: str) -> bool:
-    if len(last4) != 4:
-        return False
-    phone_digits = re.sub(r"\D", "", phone or "")
-    if len(phone_digits) >= 4 and phone_digits[-4:] == last4:
-        return True
-    clean_email = (email or "").strip().lower()
-    l4_lower = last4.lower()
-    if len(clean_email) >= 4 and clean_email[-4:] == l4_lower:
-        return True
-    if "@" in clean_email:
-        local = clean_email.split("@", 1)[0]
-        if len(local) >= 4 and local[-4:] == l4_lower:
+def _matches_last4(phone: str | None, email: str | None, contact_hint: str) -> bool:
+    hint = (contact_hint or "").strip()
+    if len(hint) == 4 and hint.isdigit():
+        phone_digits = re.sub(r"\D", "", phone or "")
+        if len(phone_digits) >= 4 and phone_digits[-4:] == hint:
+            return True
+    if len(hint) == 3:
+        clean_email = (email or "").strip().lower()
+        if len(clean_email) >= 3 and clean_email[:3] == hint.lower():
             return True
     return False
 
@@ -155,18 +152,19 @@ def lookup_public_status(
     client_key: str = "global",
 ) -> dict[str, Any]:
     """
-    Public unauthenticated status lookup by Ticket ID + last 4 digits of phone
-    or last 4 characters of email/local-part. Rate-limited; strips all PII,
+    Public unauthenticated status lookup by Ticket ID + last 4 digits of registered
+    mobile OR first 3 characters of registered email. Rate-limited; strips all PII,
     remarks, officer names, photos, and internal staff notes.
     """
     now_dt = _utc_now(now)
     clean_ticket = sanitize_text(incident_id or "", max_length=40, field_name="Ticket ID").upper()
-    clean_last4 = (last4_contact or "").strip()
+    clean_hint = (last4_contact or "").strip()
 
     with closing(_db.get_connection()) as conn, conn:
         _check_and_bump_rate_limit(conn, client_key, now_dt)
 
-    if len(clean_ticket) < 4 or len(clean_last4) != 4:
+    valid_hint = (len(clean_hint) == 4 and clean_hint.isdigit()) or len(clean_hint) == 3
+    if len(clean_ticket) < 4 or not valid_hint:
         raise ValueError(_GENERIC_LOOKUP_ERROR)
 
     with closing(_db.get_connection()) as conn:
@@ -185,7 +183,7 @@ def lookup_public_status(
             (clean_ticket,),
         ).fetchone()
 
-        if row is None or not _matches_last4(row["phone"], row["email"], clean_last4):
+        if row is None or not _matches_last4(row["phone"], row["email"], clean_hint):
             raise ValueError(_GENERIC_LOOKUP_ERROR)
 
         upd_rows = conn.execute(

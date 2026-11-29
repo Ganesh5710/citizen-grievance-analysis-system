@@ -286,14 +286,14 @@ def render_auth_page() -> None:
         with tab_track:
             st.markdown("#### Public Ticket Status Lookup (No Login Required)")
             st.caption(
-                "Enter your Ticket ID and the last 4 digits of your registered phone number "
-                "(or last 4 characters of your registered email) to inspect live status without exposing personal details."
+                "Enter your Ticket ID and either the first 3 characters of your registered email "
+                "or the last 4 digits of your registered mobile number to inspect live status without exposing personal details."
             )
             qp_ticket = str(st.query_params.get("ticket", "") or "").strip()
             with st.form("public_ticket_lookup_form"):
                 pt_id = st.text_input("Ticket ID", value=qp_ticket, placeholder="e.g. CIV-2026-0001", key="pub_track_id")
                 pt_last4 = st.text_input(
-                    "Last 4 digits of phone OR last 4 chars of email",
+                    "First 3 characters of email OR last 4 digits of mobile",
                     max_chars=4,
                     key="pub_track_last4",
                 )
