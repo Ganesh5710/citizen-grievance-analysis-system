@@ -19,6 +19,7 @@ complaints.db-wal
 complaints.db-shm
 uploads/
 logs/
+backups/
 
 # Jupyter
 .ipynb_checkpoints/

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import re
 import sqlite3
 
-from core.config import get_env_int
+from core.config import get_env_int, get_env_str
 from core.database import get_connection
 from core.logging_setup import get_logger
 from core.permissions import VALID_ROLES, require
@@ -1119,4 +1119,309 @@ def confirm_password_reset(
         )
         _clear_failed_attempts(conn, user_row["username"])
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_row["id"],)).fetchone()
+    return _row_to_user(updated)
+
+
+# ---------------------------------------------------------------------------
+# Phase 0 Master Spec: One-Time Invite / Production Setup Tokens (No Default Passwords)
+# ---------------------------------------------------------------------------
+
+
+def _derive_unique_username(conn: sqlite3.Connection, email: str, preferred: str | None = None) -> str:
+    """Derive a valid unique username from a preferred handle or email local part."""
+    raw_base = (preferred or email.split("@", 1)[0] or "staff_user").strip().lower()
+    cleaned = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in raw_base).strip("_")
+    if len(cleaned) < 3:
+        cleaned = f"user_{cleaned or 'staff'}"
+    base = cleaned[:40]
+    candidate = base
+    suffix = 1
+    while conn.execute("SELECT 1 FROM users WHERE lower(username) = ?", (candidate.lower(),)).fetchone() is not None:
+        candidate = f"{base[:34]}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _deliver_setup_link(
+    email: str,
+    full_name: str,
+    role: str,
+    setup_url: str,
+    ttl_hours: int,
+    *,
+    smtp_sender=None,
+) -> str:
+    """Send setup link via SMTP in live mode, or avoid logging secrets while returning delivery mode."""
+    smtp_mode = get_env_str("SMTP_MODE", "console").strip().lower() or "console"
+    subject = "Account Setup Link - Citizen Grievance Portal"
+    body = (
+        f"Hello {full_name},\n\n"
+        f"An account with role '{role}' has been created for you on Citizen Grievance Portal.\n"
+        f"Complete your password setup using this one-time link (expires in {ttl_hours} hours):\n\n"
+        f"{setup_url}\n\n"
+        "This link can only be used once. If you did not expect this invitation, please ignore this email."
+    )
+    if smtp_sender is not None:
+        smtp_sender(email, subject, body)
+        return "smtp"
+    if smtp_mode != "console":
+        from notifications.service import _send_via_smtp
+
+        _send_via_smtp(email, subject, body)
+        return "smtp"
+    return "console"
+
+
+def create_setup_invite(
+    email: str,
+    full_name: str,
+    role: str = "state_head",
+    *,
+    username: str | None = None,
+    phone: str = "",
+    department_id: int | None = None,
+    district_id: int | None = None,
+    mandal_id: int | None = None,
+    ttl_hours: int = 48,
+    purpose: str = "account_setup",
+    base_url: str | None = None,
+    now: datetime | None = None,
+    smtp_sender=None,
+) -> dict:
+    """
+    Create or refresh an unactivated staff/state_head account with a cryptographic
+    single-use hashed setup token in `invite_tokens`. Never assigns a default password
+    and never logs tokens/links in live mode.
+    """
+    import secrets
+
+    clean_phone, clean_email = _validate_contact_fields(phone, email)
+    clean_email = clean_email.lower()
+    if not clean_email or not _EMAIL_RE.match(clean_email):
+        raise ValueError("A valid official email address is required.")
+
+    clean_full_name = sanitize_text(full_name or "", max_length=100, field_name="Full name")
+    if len(clean_full_name) < 2:
+        raise ValueError("Full name must be at least 2 characters long.")
+
+    allowed_roles = ("state_head", "super_admin", "admin", "employee")
+    if role not in allowed_roles:
+        raise ValueError(f"Invite role must be one of: {', '.join(allowed_roles)}.")
+
+    if int(ttl_hours) < 1 or int(ttl_hours) > 168:
+        raise ValueError("Invite expiry must be between 1 and 168 hours.")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+    exp_str = _fmt_dt(now_dt + timedelta(hours=int(ttl_hours)))
+
+    # Unusable cryptographic placeholder hash until invite is redeemed
+    unusable_secret = secrets.token_urlsafe(36)
+    pw_hash, pw_salt = hash_password(unusable_secret)
+    raw_token = secrets.token_urlsafe(32)
+    tok_hash, tok_salt = hash_password(raw_token)
+
+    with closing(get_connection()) as conn, conn:
+        existing = conn.execute(
+            "SELECT id, username, role, is_active, email_verified FROM users WHERE lower(email) = ?",
+            (clean_email,),
+        ).fetchone()
+        if existing is not None:
+            if existing["is_active"] and existing["email_verified"]:
+                raise ValueError("An active verified account already exists for that email.")
+            user_id = int(existing["id"])
+            resolved_username = existing["username"]
+            conn.execute(
+                """
+                UPDATE users
+                SET full_name = ?, role = ?, password_hash = ?, salt = ?,
+                    department_id = ?, district_id = ?, mandal_id = ?,
+                    phone = COALESCE(NULLIF(?, ''), phone),
+                    is_active = 0, email_verified = 0, must_change_password = 1
+                WHERE id = ?
+                """,
+                (
+                    clean_full_name,
+                    role,
+                    pw_hash,
+                    pw_salt,
+                    department_id,
+                    district_id,
+                    mandal_id,
+                    clean_phone,
+                    user_id,
+                ),
+            )
+        else:
+            resolved_username = _derive_unique_username(conn, clean_email, preferred=username)
+            cur = conn.execute(
+                """
+                INSERT INTO users
+                    (username, full_name, password_hash, salt, role,
+                     department_id, district_id, mandal_id,
+                     is_active, must_change_password, preferred_language,
+                     phone, email, email_verified, email_notifications, in_app_notifications)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'en', ?, ?, 0, 1, 1)
+                """,
+                (
+                    resolved_username,
+                    clean_full_name,
+                    pw_hash,
+                    pw_salt,
+                    role,
+                    department_id,
+                    district_id,
+                    mandal_id,
+                    clean_phone,
+                    clean_email,
+                ),
+            )
+            user_id = int(cur.lastrowid)
+
+        conn.execute(
+            "UPDATE invite_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+            (now_str, user_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO invite_tokens
+                (user_id, email, token_hash, token_salt, purpose, expires_at, used_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (user_id, clean_email, tok_hash, tok_salt, purpose, exp_str, now_str),
+        )
+
+    app_base = (base_url or get_env_str("APP_BASE_URL", "") or get_env_str("PUBLIC_BASE_URL", "http://localhost:8501")).rstrip("/")
+    setup_url = f"{app_base}/?setup_token={raw_token}"
+    delivery_mode = _deliver_setup_link(
+        clean_email,
+        clean_full_name,
+        role,
+        setup_url,
+        int(ttl_hours),
+        smtp_sender=smtp_sender,
+    )
+    return {
+        "user_id": user_id,
+        "username": resolved_username,
+        "full_name": clean_full_name,
+        "email": clean_email,
+        "role": role,
+        "expires_at": exp_str,
+        "delivery_mode": delivery_mode,
+        "token": raw_token if (delivery_mode == "console" or smtp_sender is not None) else "",
+        "setup_url": setup_url if (delivery_mode == "console" or smtp_sender is not None) else "",
+    }
+
+
+def _match_invite_row(conn: sqlite3.Connection, clean_token: str) -> sqlite3.Row | None:
+    rows = conn.execute(
+        """
+        SELECT it.id, it.user_id, it.email, it.token_hash, it.token_salt,
+               it.purpose, it.expires_at, it.used_at, it.created_at,
+               u.username, u.full_name, u.role
+        FROM invite_tokens it
+        JOIN users u ON u.id = it.user_id
+        WHERE it.used_at IS NULL
+        ORDER BY it.id DESC
+        LIMIT 50
+        """
+    ).fetchall()
+    for row in rows:
+        if verify_password(clean_token, row["token_hash"], row["token_salt"]):
+            return row
+    return None
+
+
+def get_invite_token_info(token: str, *, now: datetime | None = None) -> dict | None:
+    """Inspect a setup/invite token without consuming it; returns metadata or None if invalid/expired."""
+    clean_token = (token or "").strip()
+    if len(clean_token) < 16 or len(clean_token) > 256:
+        return None
+    now_dt = _utc_now(now)
+    with closing(get_connection()) as conn:
+        row = _match_invite_row(conn, clean_token)
+    if row is None:
+        return None
+    exp_dt = _parse_dt(row["expires_at"])
+    if exp_dt is None or exp_dt <= now_dt:
+        return None
+    return {
+        "user_id": int(row["user_id"]),
+        "username": row["username"],
+        "full_name": row["full_name"],
+        "email": row["email"],
+        "role": row["role"],
+        "purpose": row["purpose"],
+        "expires_at": row["expires_at"],
+    }
+
+
+def redeem_invite_token(
+    token: str,
+    new_password: str,
+    *,
+    full_name: str | None = None,
+    username: str | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """
+    Validate a single-use 48-hour setup/invite token, set the account password,
+    mark email_verified=1 & is_active=1, and consume the token atomically.
+    """
+    clean_token = (token or "").strip()
+    if len(clean_token) < 16 or len(clean_token) > 256:
+        raise ValueError("Invalid or already used setup link.")
+    if not isinstance(new_password, str) or len(new_password) < 8:
+        raise ValueError("Password must be at least 8 characters long.")
+    if len(new_password) > 128:
+        raise ValueError("Password must not exceed 128 characters.")
+
+    now_dt = _utc_now(now)
+    now_str = _fmt_dt(now_dt)
+
+    with closing(get_connection()) as conn, conn:
+        row = _match_invite_row(conn, clean_token)
+        if row is None:
+            raise ValueError("Invalid or already used setup link.")
+        exp_dt = _parse_dt(row["expires_at"])
+        if exp_dt is None or exp_dt <= now_dt:
+            raise ValueError("This setup link has expired. Please request a new setup link.")
+
+        target_username = row["username"]
+        if username is not None and username.strip():
+            clean_un = sanitize_text(username, max_length=50, field_name="Username")
+            if len(clean_un) < 3 or not _USERNAME_RE.match(clean_un):
+                raise ValueError("Username must be at least 3 characters (letters, digits, underscores).")
+            conflict = conn.execute(
+                "SELECT 1 FROM users WHERE lower(username) = ? AND id != ?",
+                (clean_un.lower(), row["user_id"]),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError(f"Username '{clean_un}' is already taken.")
+            target_username = clean_un
+
+        target_name = row["full_name"]
+        if full_name is not None and full_name.strip():
+            clean_fn = sanitize_text(full_name, max_length=100, field_name="Full name")
+            if len(clean_fn) < 2:
+                raise ValueError("Full name must be at least 2 characters long.")
+            target_name = clean_fn
+
+        new_hash, new_salt = hash_password(new_password)
+        conn.execute(
+            "UPDATE invite_tokens SET used_at = ? WHERE id = ?",
+            (now_str, row["id"]),
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET username = ?, full_name = ?, password_hash = ?, salt = ?,
+                is_active = 1, email_verified = 1, must_change_password = 0
+            WHERE id = ?
+            """,
+            (target_username, target_name, new_hash, new_salt, row["user_id"]),
+        )
+        _clear_failed_attempts(conn, target_username)
+        updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (row["user_id"],)).fetchone()
     return _row_to_user(updated)

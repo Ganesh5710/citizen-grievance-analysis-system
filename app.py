@@ -341,9 +341,66 @@ def render_topbar(user: dict) -> None:
             st.rerun()
 
 
+def _render_setup_token_page(setup_token: str) -> None:
+    """Render one-time password setup page for `?setup_token=` / `?invite_token=` links."""
+    from core.auth import get_invite_token_info, redeem_invite_token
+
+    _, col_m, _ = st.columns([1, 2, 1])
+    with col_m:
+        render_html(
+            """
+            <div class="cgs-card cgs-hero-card">
+                <div class="cgs-top-line"></div>
+                <h1 style="margin:6px 0 6px 0;">Account Setup</h1>
+                <p class="cgs-muted" style="margin:0;">Complete your one-time password setup to activate your account.</p>
+            </div>
+            """
+        )
+        info = get_invite_token_info(setup_token)
+        if info is None:
+            st.error("This setup link is invalid, expired, or has already been used.")
+            if st.button("Back to Login", key="setup_back_to_login"):
+                st.query_params.clear()
+                st.rerun()
+            return
+
+        role_label = html.escape(str(info["role"]).replace("_", " ").upper())
+        st.info(
+            f"Setting up account for {info['full_name']} ({info['email']}) — Role: {role_label}. "
+            f"Expires at {info['expires_at']} UTC."
+        )
+        with st.form("setup_token_form"):
+            chosen_username = st.text_input(
+                "Username",
+                value=info["username"],
+                key="setup_tok_username",
+            )
+            chosen_pw = st.text_input("New Password (min 8 chars)", type="password", key="setup_tok_pw1")
+            chosen_pw2 = st.text_input("Confirm New Password", type="password", key="setup_tok_pw2")
+            submitted = st.form_submit_button("Activate Account", type="primary")
+
+        if submitted:
+            if chosen_pw != chosen_pw2:
+                st.error("Passwords do not match.")
+            else:
+                try:
+                    redeem_invite_token(setup_token, chosen_pw, username=chosen_username)
+                    st.query_params.clear()
+                    st.success("Account activated! Please sign in with your username and new password.")
+                except ValueError as exc:
+                    st.error(str(exc))
+
+
 def main() -> None:
     if str(st.query_params.get("health", "")).strip() == "1":
         st.json(get_health_status())
+        return
+
+    setup_token = str(
+        st.query_params.get("setup_token", "") or st.query_params.get("invite_token", "") or ""
+    ).strip()
+    if setup_token and st.session_state.get("user") is None:
+        _render_setup_token_page(setup_token)
         return
 
     user = st.session_state.get("user")

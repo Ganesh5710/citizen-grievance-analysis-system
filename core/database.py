@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS users (
     full_name             TEXT NOT NULL,
     password_hash         TEXT NOT NULL,
     salt                  TEXT NOT NULL,
-    role                  TEXT NOT NULL CHECK(role IN ('user','employee','admin','super_admin')),
+    role                  TEXT NOT NULL CHECK(role IN ('user','employee','admin','super_admin','state_head')),
     department_id         INTEGER REFERENCES departments(id),
     district_id           INTEGER REFERENCES districts(id),
     mandal_id             INTEGER REFERENCES mandals(id),
@@ -587,6 +587,18 @@ CREATE TABLE IF NOT EXISTS public_status_rate_limits (
     attempt_count INTEGER NOT NULL DEFAULT 0,
     window_start  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS invite_tokens (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email      TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    token_salt TEXT NOT NULL,
+    purpose    TEXT NOT NULL DEFAULT 'staff_invite',
+    expires_at TEXT NOT NULL,
+    used_at    TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+);
 """
 
 _DEFAULT_DEPARTMENTS = [
@@ -732,6 +744,43 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
             "WHERE username = 'employee' AND role = 'employee' AND department_id IS NULL",
             (water["id"],),
         )
+
+    ddl = _table_sql(conn, "users")
+    if "'state_head'" not in ddl:
+        all_cols = sorted(_table_columns(conn, "users"))
+        conn.execute("""
+            CREATE TABLE users_new (
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                username              TEXT UNIQUE NOT NULL,
+                full_name             TEXT NOT NULL,
+                password_hash         TEXT NOT NULL,
+                salt                  TEXT NOT NULL,
+                role                  TEXT NOT NULL CHECK(role IN ('user','employee','admin','super_admin','state_head')),
+                department_id         INTEGER REFERENCES departments(id),
+                district_id           INTEGER REFERENCES districts(id),
+                mandal_id             INTEGER REFERENCES mandals(id),
+                is_active             INTEGER NOT NULL DEFAULT 1,
+                must_change_password  INTEGER NOT NULL DEFAULT 0,
+                failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until          TEXT,
+                preferred_language    TEXT NOT NULL DEFAULT 'en',
+                phone                 TEXT DEFAULT '',
+                email                 TEXT DEFAULT '',
+                email_verified        INTEGER NOT NULL DEFAULT 0,
+                email_notifications   INTEGER NOT NULL DEFAULT 1,
+                in_app_notifications  INTEGER NOT NULL DEFAULT 1,
+                confirmed_spam_count  INTEGER NOT NULL DEFAULT 0,
+                spam_blocked_until    TEXT,
+                anonymized_at         TEXT,
+                created_at            TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        new_cols = sorted(_table_columns(conn, "users_new"))
+        common = [c for c in new_cols if c in all_cols]
+        col_sql = ", ".join(common)
+        conn.execute(f"INSERT INTO users_new ({col_sql}) SELECT {col_sql} FROM users")
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE users_new RENAME TO users")
 
 
 def _migrate_complaint_updates(conn: sqlite3.Connection) -> None:
@@ -1279,7 +1328,7 @@ def has_pending_seed_password_reset() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Auto-init on import
+# Auto-init schema on import (NO automatic seeded passwords in production;
+# run `python scripts/seed_production.py` with SEED_ADMIN_EMAIL to bootstrap.)
 # ---------------------------------------------------------------------------
 init_db()
-seed_demo_accounts()
