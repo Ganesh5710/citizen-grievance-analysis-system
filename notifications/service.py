@@ -17,6 +17,7 @@ from typing import Any, Callable
 from core.config import get_env_bool, get_env_int, get_env_str
 import core.database as _db
 from core.logging_setup import get_logger
+from core.utils import utc_now, utc_now_str as _utc_now
 
 _logger = get_logger("notifications")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -24,15 +25,8 @@ _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 MAX_EMAIL_ATTEMPTS = 3
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-
 def _utc_today(now: datetime | None = None) -> str:
-    dt = now if now is not None else datetime.now(timezone.utc)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    return utc_now(now).strftime("%Y-%m-%d")
 
 
 class EmailQuotaExceededError(ValueError):
@@ -164,6 +158,7 @@ def deliver_pending_emails(
     *,
     limit: int = 25,
     smtp_sender: Callable[[str, str, str], None] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, int]:
     """
     Attempt delivery of queued 'email' notifications (`status='pending'`, `attempts < 3`).
@@ -204,7 +199,7 @@ def deliver_pending_emails(
             body_txt = r["body"] or r["message"] or ""
             try:
                 allowed_quota = reserve_email_send_slot_in_conn(
-                    conn, email_addr, purpose="notification", is_essential=False
+                    conn, email_addr, purpose="notification", is_essential=False, now=now
                 )
             except EmailQuotaExceededError:
                 break

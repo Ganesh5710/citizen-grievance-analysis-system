@@ -203,3 +203,19 @@ def get_public_transparency_by_area(
         "visible_areas": visible_areas,
         "suppressed_groups_count": suppressed_count,
     }
+
+
+def get_public_transparency_summary(
+    actor: dict | None = None,
+    *,
+    district_name: str | None = None,
+) -> dict[str, Any]:
+    """Return combined district + ward/area public transparency metrics with < 5 suppression."""
+    dist_data = get_public_transparency_by_district(actor)
+    area_data = get_public_transparency_by_area(actor, district_name=district_name)
+    return {
+        "total_complaints": dist_data["total_complaints"],
+        "visible_districts": dist_data["visible_districts"],
+        "visible_areas": area_data["visible_areas"],
+        "suppressed_groups_count": dist_data["suppressed_groups_count"] + area_data["suppressed_groups_count"],
+    }

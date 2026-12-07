@@ -42,8 +42,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from core.config import PROJECT_ROOT, get_env_str
 from core.logging_setup import get_logger
-from ml.features import DurationNumericFeatures
-from model.preprocessing import clean_text
+from ml.features import DurationNumericFeatures, clean_text
 
 logger = get_logger("ml.trainer")
 

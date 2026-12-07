@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  --cgs-bg: #f8fafc;
+  --cgs-surface: #ffffff;
+  --cgs-surface-muted: #f1f5f9;
+  --cgs-border: #e2e8f0;
+  --cgs-text: #0f172a;
+  --cgs-text-muted: #475569;
+  --cgs-accent: #1d4ed8;
+  --cgs-accent-soft: #eff6ff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --cgs-bg: #0b1120;
+    --cgs-surface: #111827;
+    --cgs-surface-muted: #1e293b;
+    --cgs-border: #334155;
+    --cgs-text: #f1f5f9;
+    --cgs-text-muted: #94a3b8;
+    --cgs-accent: #60a5fa;
+    --cgs-accent-soft: rgba(59, 130, 246, 0.14);
+  }
+}
+
+body {
+  background-color: var(--cgs-bg);
+  color: var(--cgs-text);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  margin: 0;
+}
+
+.cgs-card {
+  background-color: var(--cgs-surface);
+  border: 1px solid var(--cgs-border);
+  border-radius: 0.75rem;
+}
+
+.cgs-input {
+  background-color: var(--cgs-surface);
+  color: var(--cgs-text);
+  border: 1px solid var(--cgs-border);
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  width: 100%;
+}
+
+.cgs-input:focus {
+  outline: 2px solid var(--cgs-accent);
+  outline-offset: 1px;
+}
+
+.cgs-muted {
+  color: var(--cgs-text-muted);
+}

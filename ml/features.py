@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
+import re
 from typing import Iterable
 
 import numpy as np
@@ -16,6 +17,20 @@ from scipy import sparse
 from sklearn.base import BaseEstimator, TransformerMixin
 
 from nlp.duration import analyze_duration_and_recurrence
+
+_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
+    "he", "in", "is", "it", "its", "of", "on", "that", "the", "to", "was",
+    "were", "will", "with",
+}
+
+
+def clean_text(text: str) -> str:
+    """Normalize complaint text cleanly without external corpus downloads."""
+    if not isinstance(text, str):
+        return ""
+    lowered = re.sub(r"[^a-zA-Z\s]", "", text.lower())
+    return " ".join(w for w in lowered.split() if w not in _STOP_WORDS)
 
 
 DURATION_FEATURE_NAMES = np.array([

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.py"
+    }
+  ],
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{tests/**,notebooks/**,.venv/**,logs/**,backups/**,uploads/**,ui/**,app.py,src/**,.next/**,node_modules/**}"
+    }
+  },
+  "schedules": {
+    "sla-escalations": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/cron/escalations",
+      "requestMethod": "GET"
+    }
+  }
+}

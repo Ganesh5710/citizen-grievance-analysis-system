@@ -17,15 +17,7 @@ from sklearn.ensemble import IsolationForest
 from core.config import get_env_float, get_env_int
 import core.database as _db
 from core.permissions import require
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    dt = now or datetime.now(timezone.utc)
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-
-
-def _fmt_dt(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+from core.utils import format_utc as _fmt_dt, utc_now as _utc_now
 
 
 def detect_anomalies(

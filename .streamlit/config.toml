@@ -7,3 +7,9 @@ primaryColor = "#2563eb"
 
 [theme.dark]
 primaryColor = "#3b82f6"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

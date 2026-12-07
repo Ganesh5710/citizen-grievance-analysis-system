@@ -1,0 +1,339 @@
+"""
+Database bootstrap: SQLite WAL + busy_timeout connection factory, schema init,
+migrations, Hyderabad wards seeding, SLA seeding, and hardened one-time account seeding.
+"""
+
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any
+
+from core.logging_setup import get_logger
+
+try:
+    from sqlalchemy.exc import IntegrityError as _SAIntegrityError
+except ImportError:  # pragma: no cover - sqlite-only environment
+    _SAIntegrityError = None
+
+INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (
+    (sqlite3.IntegrityError, _SAIntegrityError) if _SAIntegrityError is not None else (sqlite3.IntegrityError,)
+)
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when the configured database backend cannot be reached."""
+
+
+_logger = get_logger("database")
+_CGS_SCHEMA_REV = "2026-11-29-p8"
+_PG_ENGINES: dict[str, Any] = {}
+_SERIAL_ID_TABLES: frozenset[str] = frozenset({
+    "departments", "wards", "countries", "states", "districts", "mandals",
+    "towns_villages", "areas", "pincodes", "location_load_logs",
+    "sla_policies", "users", "complaints", "complaint_updates", "complaint_notes",
+    "complaint_images", "complaint_appeals", "notifications", "audit_logs",
+    "email_otps", "sessions", "email_send_logs", "incident_groups",
+    "jurisdiction_units", "user_jurisdictions", "village_coverage",
+    "review_queue", "duration_logs", "priority_feedback", "spam_logs",
+})
+
+# ---------------------------------------------------------------------------
+# Path & DATABASE_URL abstraction
+# ---------------------------------------------------------------------------
+DEFAULT_DB_PATH: Path = Path(__file__).parent.parent / "complaints.db"
+
+
+def get_database_url() -> str:
+    """Return configured DATABASE_URL, defaulting to local SQLite file path."""
+    override_path = os.environ.get("CGS_DB_PATH")
+    if override_path:
+        return f"sqlite:///{override_path}"
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    return f"sqlite:///{DEFAULT_DB_PATH}"
+
+
+def get_database_backend(url: str | None = None) -> str:
+    """Return 'postgres' for postgresql:// / postgres:// URLs, else 'sqlite'."""
+    u = (url if url is not None else get_database_url()).strip().lower()
+    if u.startswith(("postgresql://", "postgres://", "postgresql+")):
+        return "postgres"
+    return "sqlite"
+
+
+def get_db_path() -> Path:
+    """Resolve SQLite DB path dynamically (honors CGS_DB_PATH and sqlite:/// URLs)."""
+    override = os.environ.get("CGS_DB_PATH")
+    if override:
+        return Path(override)
+    env_url = os.environ.get("DATABASE_URL", "").strip()
+    if env_url.lower().startswith("sqlite:///"):
+        return Path(env_url[len("sqlite:///"):])
+    return DEFAULT_DB_PATH
+
+
+def translate_sql_placeholders(sql: str, params: tuple | list = ()) -> tuple[str, dict[str, Any]]:
+    """Convert sqlite '?' positional placeholders to SQLAlchemy ':p0, :p1, ...' named parameters."""
+    idx = 0
+    param_map: dict[str, Any] = {}
+    out: list[str] = []
+    in_single = False
+    for ch in sql:
+        if ch == "'":
+            in_single = not in_single
+            out.append(ch)
+        elif ch == "?" and not in_single:
+            key = f"p{idx}"
+            out.append(f":{key}")
+            param_map[key] = params[idx] if idx < len(params) else None
+            idx += 1
+        else:
+            out.append(ch)
+    return "".join(out), param_map
+
+
+def translate_sqlite_ddl_for_postgres(ddl: str) -> str:
+    """Convert core SQLite DDL constructs into PostgreSQL-compatible DDL."""
+    out = re.sub(
+        r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+        "SERIAL PRIMARY KEY",
+        ddl,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(r"\bdatetime\s*\(\s*'now'\s*\)", "CURRENT_TIMESTAMP", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bREAL\b", "DOUBLE PRECISION", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bBLOB\b", "BYTEA", out, flags=re.IGNORECASE)
+    return out
+
+
+def utc_now_str(now: datetime | None = None) -> str:
+    """Return current UTC timestamp formatted as 'YYYY-MM-DD HH:MM:SS'."""
+    dt = now or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+DB_PATH: Path = get_db_path()
+
+# ---------------------------------------------------------------------------
+# Connection factory
+# ---------------------------------------------------------------------------
+
+
+class _DualRow(dict):
+    """Row mapping supporting both string key lookup (`row['col']`) and tuple index (`row[0]`), like sqlite3.Row."""
+
+    def __init__(self, mapping):
+        super().__init__(mapping)
+        self._seq = tuple(mapping.values())
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._seq[key]
+        return super().__getitem__(key)
+
+
+def _normalize_pg_url(url: str) -> str:
+    """Normalize postgres:// or postgresql:// URLs to SQLAlchemy's psycopg v3 driver."""
+    u = url.strip()
+    if u.startswith("postgres://"):
+        return "postgresql+psycopg://" + u[len("postgres://"):]
+    if u.startswith("postgresql://"):
+        return "postgresql+psycopg://" + u[len("postgresql://"):]
+    return u
+
+
+def _get_postgres_engine(url: str):
+    """Return a cached pooled SQLAlchemy Engine for a PostgreSQL URL."""
+    norm_url = _normalize_pg_url(url)
+    engine = _PG_ENGINES.get(norm_url)
+    if engine is not None:
+        return engine
+    try:
+        from sqlalchemy import create_engine  # noqa: WPS433
+    except ImportError as exc:
+        raise DatabaseUnavailableError(
+            "SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL."
+        ) from exc
+    engine = create_engine(
+        norm_url,
+        pool_pre_ping=True,
+        pool_size=int(os.environ.get("DB_POOL_SIZE", "5")),
+        max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+        future=True,
+    )
+    _PG_ENGINES[norm_url] = engine
+    return engine
+
+
+def translate_dml_for_postgres(sql: str) -> str:
+    """Translate SQLite DML (`INSERT OR IGNORE INTO ...`) to PostgreSQL (`ON CONFLICT DO NOTHING`)."""
+    stripped = sql.lstrip()
+    if re.match(r"^INSERT\s+OR\s+IGNORE\s+INTO\b", stripped, flags=re.IGNORECASE):
+        body = re.sub(
+            r"^INSERT\s+OR\s+IGNORE\s+INTO\b",
+            "INSERT INTO",
+            stripped,
+            count=1,
+            flags=re.IGNORECASE,
+        ).rstrip().rstrip(";")
+        if "ON CONFLICT" not in body.upper():
+            body = f"{body} ON CONFLICT DO NOTHING"
+        return body
+    return sql
+
+
+class _PgResultProxy:
+    """sqlite3-compatible cursor wrapper for PostgreSQL SQLAlchemy results."""
+
+    def __init__(self, result, *, rows_override: list[_DualRow] | None = None, lastrowid: int | None = None):
+        self._result = result
+        self._rows_override = rows_override
+        self._idx = 0
+        self.lastrowid = lastrowid if lastrowid is not None else getattr(result, "lastrowid", None)
+
+    def fetchone(self):
+        if self._rows_override is not None:
+            if self._idx >= len(self._rows_override):
+                return None
+            row = self._rows_override[self._idx]
+            self._idx += 1
+            return row
+        r = self._result.mappings().first()
+        return _DualRow(r) if r is not None else None
+
+    def fetchall(self):
+        if self._rows_override is not None:
+            return list(self._rows_override[self._idx:])
+        return [_DualRow(r) for r in self._result.mappings().all()]
+
+
+class PostgresConnectionAdapter:
+    """
+    Unified DB connection adapter wrapping pooled SQLAlchemy Core when DATABASE_URL
+    points to PostgreSQL. Translates '?' placeholders, SQLite DDL/PRAGMA, and `INSERT OR IGNORE`.
+    """
+
+    def __init__(self, url: str):
+        try:
+            from sqlalchemy import text  # noqa: WPS433
+        except ImportError as exc:
+            raise DatabaseUnavailableError(
+                "SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL."
+            ) from exc
+        self._text = text
+        try:
+            self._engine = _get_postgres_engine(url)
+            self._conn = self._engine.connect()
+        except DatabaseUnavailableError:
+            raise
+        except Exception as exc:
+            raise DatabaseUnavailableError(
+                "Database is temporarily unavailable. Please verify PostgreSQL connectivity and retry."
+            ) from exc
+
+    def execute(self, sql: str, params: tuple | list = ()):
+        clean_sql = (sql or "").strip()
+        upper_sql = clean_sql.upper()
+
+        if upper_sql.startswith("PRAGMA"):
+            m_ti = re.match(r"^PRAGMA\s+table_info\(([^)]+)\)", clean_sql, flags=re.IGNORECASE)
+            if m_ti:
+                tbl = m_ti.group(1).strip().strip("'\"")
+                res = self._conn.execute(
+                    self._text(
+                        "SELECT column_name AS name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :tbl ORDER BY ordinal_position"
+                    ),
+                    {"tbl": tbl.lower()},
+                )
+                return _PgResultProxy(res)
+            return _PgResultProxy(None, rows_override=[])
+
+        if "SQLITE_MASTER" in upper_sql:
+            if "SELECT SQL" in upper_sql:
+                return _PgResultProxy(None, rows_override=[])
+            tbl_name = params[0] if params else ""
+            if not tbl_name:
+                m_nm = re.search(r"name\s*=\s*'([^']+)'", clean_sql, flags=re.IGNORECASE)
+                tbl_name = m_nm.group(1) if m_nm else ""
+            res = self._conn.execute(
+                self._text(
+                    "SELECT 1 AS exists_flag FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_name = :tbl"
+                ),
+                {"tbl": str(tbl_name).lower()},
+            )
+            return _PgResultProxy(res)
+
+        if upper_sql.startswith(("CREATE TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX", "ALTER TABLE")):
+            ddl = translate_sqlite_ddl_for_postgres(clean_sql)
+            return _PgResultProxy(self._conn.execute(self._text(ddl)))
+
+        translated = translate_dml_for_postgres(clean_sql)
+        pg_sql, bound = translate_sql_placeholders(translated, params)
+        pg_upper = pg_sql.strip().upper()
+        m_ins = re.match(r"^INSERT\s+INTO\s+([a-zA-Z_][a-zA-Z0-9_]*)\b", pg_sql.strip(), flags=re.IGNORECASE)
+        if (
+            m_ins
+            and m_ins.group(1).lower() in _SERIAL_ID_TABLES
+            and "RETURNING" not in pg_upper
+            and "ON CONFLICT" not in pg_upper
+        ):
+            pg_with_ret = pg_sql.rstrip().rstrip(";") + " RETURNING id"
+            res = self._conn.execute(self._text(pg_with_ret), bound)
+            first = res.mappings().first()
+            last_id = int(first["id"]) if first and "id" in first and first["id"] is not None else None
+            return _PgResultProxy(res, rows_override=[], lastrowid=last_id)
+
+        return _PgResultProxy(self._conn.execute(self._text(pg_sql), bound))
+
+    def executescript(self, sql_script: str) -> None:
+        ddl = translate_sqlite_ddl_for_postgres(sql_script or "")
+        for stmt in ddl.split(";"):
+            s = stmt.strip()
+            if s:
+                self._conn.execute(self._text(s))
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        # Return connection to pooled engine without disposing pool
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+
+
+def get_connection() -> sqlite3.Connection | PostgresConnectionAdapter:
+    """
+    Return a database connection according to DATABASE_URL (SQLite default or PostgreSQL).
+    SQLite enables WAL mode, busy_timeout, Row factory, and FK enforcement.
+    """
+    url = get_database_url()
+    if get_database_backend(url) == "postgres":
+        return PostgresConnectionAdapter(url)
+
+    conn = sqlite3.connect(str(get_db_path()), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+

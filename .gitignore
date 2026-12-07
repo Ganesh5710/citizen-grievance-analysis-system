@@ -32,3 +32,13 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Next.js & Vercel
+node_modules/
+.next/
+.vercel/
+out/
+next-env.d.ts
+tsconfig.tsbuildinfo
+.env.local
+.env*.local

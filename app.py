@@ -7,6 +7,7 @@ Follows Streamlit's native Light / Dark / System theme.
 from datetime import datetime, timezone
 import html
 import importlib
+import secrets
 import sys
 
 import pandas as pd
@@ -26,7 +27,7 @@ if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-1
             sys.modules.pop(_mod_name, None)
     importlib.invalidate_caches()
 
-from core.analytics_geo import get_public_transparency_by_district
+from core.analytics_geo import get_public_transparency_summary
 from core.auth import (
     change_own_password,
     confirm_password_reset,
@@ -91,13 +92,92 @@ def _clear_app_session() -> None:
     st.session_state.clear()
 
 
+def _render_public_transparency_section() -> None:
+    """Render the unified district and ward transparency overview with < 5 suppression."""
+    st.markdown("#### Public Transparency Overview")
+    st.caption(
+        "Aggregated civic grievance statistics by district and ward/area. "
+        "Any group with fewer than 5 complaints is suppressed to protect privacy."
+    )
+    pub = get_public_transparency_summary()
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Total Reported", pub["total_complaints"])
+    p2.metric("Districts Shown", len(pub["visible_districts"]))
+    p3.metric("Suppressed Groups (< 5)", pub["suppressed_groups_count"])
+
+    if not pub["visible_districts"] and not pub["visible_areas"]:
+        st.info(
+            "Not enough complaints have been recorded yet to display district or ward breakdowns "
+            "(groups with fewer than 5 complaints are hidden)."
+        )
+        return
+
+    if pub["visible_districts"]:
+        st.markdown("##### District Summary")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "District": d["district"],
+                    "Total": d["total"],
+                    "Awaiting Assignment": d["awaiting_assignment"],
+                    "In Progress": d["in_progress"],
+                    "Resolved / Closed": d["resolved"],
+                    "Resolution Rate (%)": d["resolution_rate_pct"],
+                    "Avg Resolution (h)": d["avg_resolution_hours"],
+                }
+                for d in pub["visible_districts"]
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+
+    if pub["visible_areas"]:
+        st.markdown("##### Ward / Area Breakdown")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "District": a["district"],
+                    "Area / Ward": a["area"],
+                    "Total": a["total"],
+                    "In Progress": a["in_progress"],
+                    "Resolved / Closed": a["resolved"],
+                    "Resolution Rate (%)": a["resolution_rate_pct"],
+                }
+                for a in pub["visible_areas"]
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+
+
+def render_secondary_page(view_name: str) -> None:
+    """Render Public Transparency or Privacy Notice as a secondary route."""
+    _, col_m, _ = st.columns([1, 2, 1])
+    with col_m:
+        render_html(
+            """
+            <div class="cgs-card cgs-hero-card">
+                <h1 style="margin:6px 0 6px 0;">Citizen Grievance Portal</h1>
+                <p class="cgs-muted" style="margin:0;">Role-Based Civic Complaint Management System</p>
+            </div>
+            """
+        )
+        if st.button("Back to Sign In", key="back_to_auth_btn"):
+            st.query_params.pop("view", None)
+            st.rerun()
+        st.markdown("---")
+        if view_name == "privacy":
+            st.markdown(get_privacy_notice_markdown())
+        else:
+            _render_public_transparency_section()
+
+
 def render_auth_page() -> None:
     _, col_m, _ = st.columns([1, 2, 1])
     with col_m:
         render_html(
             """
             <div class="cgs-card cgs-hero-card">
-                <div class="cgs-top-line"></div>
                 <h1 style="margin:6px 0 6px 0;">Citizen Grievance Portal</h1>
                 <p class="cgs-muted" style="margin:0;">Role-Based Civic Complaint Management System</p>
             </div>
@@ -106,12 +186,10 @@ def render_auth_page() -> None:
 
         _show_default_password_warning()
 
-        tab_login, tab_signup, tab_track, tab_public, tab_privacy = st.tabs([
+        tab_login, tab_signup, tab_track = st.tabs([
             "Login",
             "Sign Up",
-            "Track Ticket (Public Status)",
-            "Public Transparency",
-            "Privacy Notice",
+            "Track Ticket",
         ])
 
         with tab_login:
@@ -193,7 +271,7 @@ def render_auth_page() -> None:
             with st.expander("Forgot Password? (One-Time Email Reset Code)"):
                 with st.form("req_reset_form"):
                     r_id = st.text_input("Username or Registered Email", key="reset_req_id")
-                    if st.form_submit_button("Send 15-Min Reset Code"):
+                    if st.form_submit_button("Send 10-Min Reset Code"):
                         try:
                             msg = request_password_reset(r_id.strip())
                             st.info(msg)
@@ -215,7 +293,6 @@ def render_auth_page() -> None:
                                 st.error(str(exc))
 
         with tab_signup:
-            st.info("Public sign-up creates a Citizen account only.")
             if "signup_flash" in st.session_state:
                 st.success(st.session_state.pop("signup_flash"))
 
@@ -225,11 +302,11 @@ def render_auth_page() -> None:
                 st.session_state[f"signup_cap_{signup_gen}"] = generate_captcha_challenge()
 
             with st.form(f"signup_form_{signup_gen}", clear_on_submit=False):
-                new_username = st.text_input("Username (min 3 chars)", key=f"signup_username_{signup_gen}")
+                new_username = st.text_input("Username (3-20 chars, starts with a letter)", key=f"signup_username_{signup_gen}")
                 new_fullname = st.text_input("Full Name", key=f"signup_fullname_{signup_gen}")
                 new_email = st.text_input("Email Address (required)", key=f"signup_email_{signup_gen}")
                 new_phone = st.text_input("Mobile Number (optional, 10-digit Indian mobile)", key=f"signup_phone_{signup_gen}")
-                new_password = st.text_input("Password (min 8 chars)", type="password", key=f"signup_password_{signup_gen}")
+                new_password = st.text_input("Password (8+ chars, upper, lower, digit/symbol)", type="password", key=f"signup_password_{signup_gen}")
                 new_password2 = st.text_input("Confirm Password", type="password", key=f"signup_password2_{signup_gen}")
                 cap_input = None
                 if cap_on:
@@ -284,14 +361,14 @@ def render_auth_page() -> None:
                             st.error(str(exc))
 
         with tab_track:
-            st.markdown("#### Public Ticket Status Lookup (No Login Required)")
+            st.markdown("#### Track Ticket Status")
             st.caption(
                 "Enter your Ticket ID and either the first 3 characters of your registered email "
-                "or the last 4 digits of your registered mobile number to inspect live status without exposing personal details."
+                "or the last 4 digits of your registered mobile number."
             )
             qp_ticket = str(st.query_params.get("ticket", "") or "").strip()
             with st.form("public_ticket_lookup_form"):
-                pt_id = st.text_input("Ticket ID", value=qp_ticket, placeholder="e.g. CIV-2026-0001", key="pub_track_id")
+                pt_id = st.text_input("Ticket ID", value=qp_ticket, placeholder="e.g. CIV-A1B2C3D4", key="pub_track_id")
                 pt_last4 = st.text_input(
                     "First 3 characters of email OR last 4 digits of mobile",
                     max_chars=4,
@@ -300,8 +377,9 @@ def render_auth_page() -> None:
                 pt_go = st.form_submit_button("Check Ticket Status", type="primary")
 
             if pt_go:
+                client_key = st.session_state.setdefault("_pub_client_key", secrets.token_hex(8))
                 try:
-                    info = lookup_public_status(pt_id.strip(), pt_last4.strip())
+                    info = lookup_public_status(pt_id.strip(), pt_last4.strip(), client_key=client_key)
                     st.success(f"Ticket #{info['incident_id']} — Status: {info['status']} ({info['department']})")
                     c1, c2, c3 = st.columns(3)
                     c1.metric("Department", info["department"])
@@ -318,66 +396,16 @@ def render_auth_page() -> None:
                 except ValueError as exc:
                     st.error(str(exc))
 
-        with tab_public:
-            st.markdown("#### Public District Transparency Dashboard")
-            st.caption(
-                "Aggregated civic grievance statistics by district. "
-                "District groups with fewer than 5 complaints are suppressed to prevent identification; no personal details are shown."
-            )
-            pub = get_public_transparency_by_district()
-            p1, p2, p3 = st.columns(3)
-            p1.metric("Total Reported", pub["total_complaints"])
-            p2.metric("Districts Shown", len(pub["visible_districts"]))
-            p3.metric("Suppressed Groups (< 5)", pub["suppressed_groups_count"])
-
-            if pub["visible_districts"]:
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "District": d["district"],
-                            "Total": d["total"],
-                            "Awaiting Assignment": d["awaiting_assignment"],
-                            "In Progress": d["in_progress"],
-                            "Resolved / Closed": d["resolved"],
-                            "Resolution Rate (%)": d["resolution_rate_pct"],
-                            "Avg Resolution (h)": d["avg_resolution_hours"],
-                        }
-                        for d in pub["visible_districts"]
-                    ]),
-                    width="stretch",
-                    hide_index=True,
-                )
-            else:
-                st.info("No district currently meets the minimum aggregation threshold of 5 complaints.")
-
-            from core.analytics_geo import get_public_transparency_by_area
-
-            area_pub = get_public_transparency_by_area()
-            st.markdown("---")
-            st.markdown("#### Per-Ward / Area Transparency (Threshold >= 5 Complaints)")
-            st.caption(
-                f"Visible areas: {len(area_pub['visible_areas'])} | "
-                f"Suppressed small areas (< 5): {area_pub['suppressed_groups_count']}"
-            )
-            if area_pub["visible_areas"]:
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "District": a["district"],
-                            "Area / Ward": a["area"],
-                            "Total": a["total"],
-                            "In Progress": a["in_progress"],
-                            "Resolved / Closed": a["resolved"],
-                            "Resolution Rate (%)": a["resolution_rate_pct"],
-                        }
-                        for a in area_pub["visible_areas"]
-                    ]),
-                    width="stretch",
-                    hide_index=True,
-                )
-
-        with tab_privacy:
-            st.markdown(get_privacy_notice_markdown())
+        st.markdown("---")
+        f1, f2 = st.columns(2)
+        with f1:
+            if st.button("Public Transparency", key="footer_transparency_btn", width="stretch"):
+                st.query_params["view"] = "transparency"
+                st.rerun()
+        with f2:
+            if st.button("Privacy Notice", key="footer_privacy_btn", width="stretch"):
+                st.query_params["view"] = "privacy"
+                st.rerun()
 
 
 def render_forced_password_change(user: dict) -> None:
@@ -387,7 +415,6 @@ def render_forced_password_change(user: dict) -> None:
         render_html(
             """
             <div class="cgs-card">
-                <div class="cgs-top-line"></div>
                 <h2 style="margin:0 0 6px 0;">Password Change Required</h2>
                 <p class="cgs-muted" style="margin:0;">
                     Your password was reset by an administrator. Choose a new password to continue.
@@ -464,7 +491,6 @@ def _render_setup_token_page(setup_token: str) -> None:
         render_html(
             """
             <div class="cgs-card cgs-hero-card">
-                <div class="cgs-top-line"></div>
                 <h1 style="margin:6px 0 6px 0;">Account Setup</h1>
                 <p class="cgs-muted" style="margin:0;">Complete your one-time password setup to activate your account.</p>
             </div>
@@ -534,7 +560,7 @@ def main() -> None:
 
     if user is not None:
         last_act = st.session_state.get("last_activity_utc")
-        if is_session_expired(last_act):
+        if last_act is not None and is_session_expired(last_act):
             _clear_app_session()
             st.session_state["session_timeout_notice"] = (
                 "Your session timed out after 30 minutes of inactivity. Please log in again."
@@ -548,7 +574,11 @@ def main() -> None:
         st.warning(st.session_state.pop("session_timeout_notice"))
 
     if user is None:
-        render_auth_page()
+        view_qp = str(st.query_params.get("view", "") or "").strip().lower()
+        if view_qp in ("transparency", "privacy"):
+            render_secondary_page(view_qp)
+        else:
+            render_auth_page()
         return
 
     render_topbar(user)

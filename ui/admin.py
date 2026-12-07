@@ -121,9 +121,8 @@ def render_admin_page(user: dict) -> None:
 
     render_html(
         f"""
-        <div class="cgs-top-line"></div>
         <h2 style="margin:0 0 4px;">Mandal / Urban Admin Dashboard</h2>
-        <p class="cgs-muted" style="margin:0 0 24px;">
+        <p class="cgs-muted" style="margin:0 0 20px;">
             Logged in as <b>{display_name}</b> &nbsp;|&nbsp; Jurisdiction: <b>{jur_str}</b>
         </p>
         """

@@ -7,7 +7,6 @@ Incident Clusters (incident_groups), Priority Bump on Cluster Counts, and Cluste
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
 import threading
 from typing import Any
 
@@ -23,6 +22,7 @@ from core.logging_setup import get_logger
 from core.permissions import require
 from core.security import sanitize_text
 from core.sla import compute_due_at
+from core.utils import utc_now_str as _utc_now
 from core.wards import haversine_meters
 from geo.digipin import are_digipin_neighbors, normalize_digipin
 
@@ -33,10 +33,6 @@ _EMBED_MODEL: Any = None
 _EMBED_TRIED = False
 
 _PRIO_RANK = {"Low": 1, "Medium": 2, "High": 3}
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _load_embedding_model() -> Any | None:

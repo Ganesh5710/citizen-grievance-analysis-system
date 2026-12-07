@@ -20,21 +20,13 @@ from core.config import PROJECT_ROOT, get_env_bool, get_env_int, get_env_str
 import core.database as _db
 from core.permissions import require
 from core.security import sanitize_text
+from core.utils import format_utc as _fmt_dt, utc_now as _utc_now
 
 _DEFAULT_RULES_PATH = PROJECT_ROOT / "config" / "moderation_rules.yaml"
 _LATIN_VOWELS = set("aeiouy")
 _UNICODE_LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
 _NON_LATIN_INDIC_RE = re.compile(r"[\u0900-\u097F\u0C00-\u0C7F]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]+")
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    dt = now or datetime.now(timezone.utc)
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-
-
-def _fmt_dt(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def get_moderation_rules_path() -> Path:

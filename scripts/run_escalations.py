@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import core.database as _db  # noqa: F401 — ensure schema initialized
 from core.oversight import run_unassigned_escalation_check
+from core.privacy import purge_expired_personal_data
 from core.sla import run_escalation_check, run_priority_aging_check
 
 
@@ -24,6 +25,7 @@ def main() -> int:
     unassigned = run_unassigned_escalation_check()
     sla_summary = run_escalation_check()
     aged = run_priority_aging_check()
+    retention = purge_expired_personal_data()
     print(
         f"Escalation run complete: "
         f"unassigned_escalated={len(unassigned)}, "
@@ -31,7 +33,8 @@ def main() -> int:
         f"level_2={sla_summary['escalated_to_2']}, "
         f"level_3={sla_summary.get('escalated_to_3', 0)}, "
         f"auto_closed={sla_summary['auto_closed']}, "
-        f"priority_aged={len(aged)}"
+        f"priority_aged={len(aged)}, "
+        f"retention_anonymized={retention['anonymized_count']}"
     )
     return 0
 

@@ -24,9 +24,8 @@ def render_employee_page(user: dict) -> None:
         scope_bits.append(f"Mandal: <b>{html.escape(str(user['mandal_name']))}</b>")
     render_html(
         f"""
-        <div class="cgs-top-line"></div>
         <h2 style="margin:0 0 4px;">Employee Dashboard</h2>
-        <p class="cgs-muted" style="margin:0 0 24px;">
+        <p class="cgs-muted" style="margin:0 0 20px;">
             {" &nbsp;|&nbsp; ".join(scope_bits)}
         </p>
         """

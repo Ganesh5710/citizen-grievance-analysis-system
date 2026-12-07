@@ -33,7 +33,7 @@ class CitizenPortalUser(HttpUser):
 
     @task(1)
     def check_public_ticket_qr_route(self):
-        with self.client.get("/?ticket=CIV-00000001", name="GET /?ticket=...", catch_response=True) as resp:
+        with self.client.get("/?ticket=CIV-A1B2C3D4", name="GET /?ticket=...", catch_response=True) as resp:
             if resp.status_code == 200:
                 resp.success()
             else:

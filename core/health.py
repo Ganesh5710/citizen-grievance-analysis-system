@@ -43,14 +43,22 @@ def get_health_status() -> dict[str, Any]:
     else:
         checks["ml_model"] = {"status": "degraded_fallback", "mode": "rule_based_fallback"}
 
-    # 3. Upload directory writable
-    up_dir = Path(os.environ.get("CGS_UPLOADS_DIR", str(PROJECT_ROOT / "uploads")))
-    try:
-        up_dir.mkdir(parents=True, exist_ok=True)
-        checks["uploads_dir"] = {"status": "ok", "writable": os.access(up_dir, os.W_OK)}
-    except Exception as exc:
-        overall_ok = False
-        checks["uploads_dir"] = {"status": "error", "detail": str(exc)}
+    # 3. Upload storage readiness
+    from core.images import get_storage_backend
+
+    storage_backend = get_storage_backend()
+    if storage_backend == "db":
+        checks["uploads_dir"] = {"status": "ok", "storage_backend": "db", "writable": True}
+    elif storage_backend == "gcs":
+        checks["uploads_dir"] = {"status": "ok", "storage_backend": "gcs", "writable": True}
+    else:
+        up_dir = Path(os.environ.get("CGS_UPLOADS_DIR", str(PROJECT_ROOT / "uploads")))
+        try:
+            up_dir.mkdir(parents=True, exist_ok=True)
+            checks["uploads_dir"] = {"status": "ok", "storage_backend": "local", "writable": os.access(up_dir, os.W_OK)}
+        except Exception as exc:
+            overall_ok = False
+            checks["uploads_dir"] = {"status": "error", "detail": str(exc)}
 
     return {
         "status": "ok" if overall_ok else "error",

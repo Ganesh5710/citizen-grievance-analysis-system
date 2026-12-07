@@ -1,53 +1,190 @@
 """
-core/privacy.py
-Phase 5: Citizen DPDP Act 2023 privacy tools:
-  - Strict single-user data export (JSON & CSV) covering profile, complaints, feedback, and supports
-  - Account anonymization / deletion preserving anonymized civic governance records and audit logs
-  - Configurable data retention window and structured DPDP 2023 Privacy Notice
+Citizen privacy tools designed with India's Digital Personal Data Protection (DPDP) Act, 2023 in mind:
+  - Single-user data export (JSON & CSV) covering profile, complaints, feedback, and supports
+  - Account anonymization / deletion preserving de-identified civic governance records and audit logs
+  - Configurable data retention purge job (default 730 days)
+  - Accurate Privacy Notice matching implemented behavior
 """
 
 from __future__ import annotations
 
 from contextlib import closing
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 import io
 import json
 import secrets
 from typing import Any
 
-from core.config import get_env_int
+from core.config import get_env_int, get_env_str
 import core.database as _db
 from core.permissions import require
 from core.security import hash_password, sanitize_text
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+from core.utils import format_utc, utc_now
 
 
 def get_retention_days() -> int:
     return get_env_int("CGS_DATA_RETENTION_DAYS", 730)
 
 
+def get_grievance_officer_contact() -> str:
+    return get_env_str(
+        "CGS_GRIEVANCE_OFFICER_CONTACT",
+        "Grievance Officer (Placeholder): grievance-officer@example.gov.in | Response window: 7 working days",
+    )
+
+
 def get_privacy_notice_markdown() -> str:
     days = get_retention_days()
+    officer = get_grievance_officer_contact()
     return f"""
-### Privacy Notice (Aligned with India's Digital Personal Data Protection Act, 2023)
+### Privacy Notice (Designed with the DPDP Act, 2023 in mind)
 
-1. **Purpose Limitation & Minimal Data Collection:** Your account details (username, full name, phone, email) and complaint geo-location are collected strictly to resolve civic grievances, coordinate district departments, and notify you of ticket progress. Uploaded photos are stripped of EXIF and GPS metadata automatically.
-2. **Email Confidentiality:** Automated email alerts include only your **Ticket ID** and **Status**—never descriptions, addresses, phone numbers, or personal names.
-3. **Data Principal Rights (DPDP Act, 2023):**
-   - **Right to Access & Portability:** Use *My Privacy & Data Export* to download all personal profile, complaint, feedback, and support records in **JSON** or **CSV**.
-   - **Right to Erasure / Anonymization:** You may request account deletion at any time. Personal identifiers (name, phone, email, username) are permanently erased/anonymized while retaining de-identified ticket statistics and audit logs required for public accountability and SLA compliance.
-4. **Data Retention:** Personal records are retained for up to **{days} days** unless anonymized earlier upon your request or required longer by statutory audit obligations.
+1. **Consent & Purpose Limitation:** By creating an account and submitting a grievance, you consent to the processing of your contact details (username, name, verified email, optional mobile) and grievance address strictly to route, investigate, and resolve civic complaints and send ticket updates.
+2. **Security & Metadata Controls:** Passwords are hashed with Argon2id, citizen accounts require email OTP verification before activation, and uploaded complaint photos are automatically stripped of EXIF/GPS metadata. Automated email alerts send only your **Ticket ID** and **Status**—not descriptions, addresses, phone numbers, or personal names.
+3. **Your Data Rights:**
+   - **Right to Access & Export:** Signed-in citizens can download their profile, complaints, feedback, and support records in **JSON** or **CSV** under *Privacy & Data Export*.
+   - **Right to Correction:** You can update your name, email (re-verified via OTP), mobile number, language, and notification settings anytime from *Notification Settings*.
+   - **Right to Erasure / Anonymization:** You may anonymize and close your citizen account at any time. Personal identifiers and street/DIGIPIN details are erased, while de-identified ticket counts and audit records remain for public accountability and SLA tracking.
+4. **Data Retention:** Inactive citizen accounts with no activity within **{days} days** are automatically anonymized by the scheduled retention job unless retained for an open grievance or statutory audit obligation.
+5. **Minors' Data:** This portal is intended for adults (18+). Grievances concerning a minor should be submitted by a parent or lawful guardian without including unnecessary personal details of the minor in free text; if minor PII is reported, staff or the Grievance Officer can anonymize or remove it on request.
+6. **Grievance Officer Contact:** {officer}
 """
+
+
+def _anonymize_user_in_conn(
+    conn,
+    uid: int,
+    reason: str,
+    now_str: str,
+    *,
+    actor_label: str | None = None,
+) -> dict[str, Any]:
+    anon_username = f"anon_user_{uid}_{secrets.token_hex(3)}"
+    rand_hash, rand_salt = hash_password(secrets.token_urlsafe(32))
+
+    conn.execute(
+        """
+        UPDATE users
+        SET username = ?,
+            full_name = 'Anonymized Citizen',
+            password_hash = ?,
+            salt = ?,
+            phone = '',
+            email = '',
+            email_verified = 0,
+            email_notifications = 0,
+            in_app_notifications = 0,
+            is_active = 0,
+            anonymized_at = ?
+        WHERE id = ?
+        """,
+        (anon_username, rand_hash, rand_salt, now_str, uid),
+    )
+    conn.execute(
+        "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+        (now_str, uid),
+    )
+    conn.execute(
+        """
+        UPDATE complaints
+        SET location = 'Anonymized Area',
+            house_no = '',
+            street = '',
+            landmark = '',
+            digipin = '',
+            digipin_lat = NULL,
+            digipin_lon = NULL,
+            digipin_flagged = 0,
+            formatted_address = 'Anonymized Area',
+            updated_at = ?
+        WHERE user_id = ?
+        """,
+        (now_str, uid),
+    )
+    conn.execute(
+        """
+        INSERT INTO moderation_audit_log
+            (actor_id, actor_username, target_user_id, target_username, complaint_id, action, reason, created_at)
+        VALUES (?, ?, ?, ?, NULL, 'dpdp_account_anonymized', ?, ?)
+        """,
+        (
+            uid if actor_label is None else None,
+            actor_label or anon_username,
+            uid,
+            anon_username,
+            reason,
+            now_str,
+        ),
+    )
+    return {"anonymized_user_id": uid, "anonymized_username": anon_username, "anonymized_at": now_str}
+
+
+def purge_expired_personal_data(
+    *,
+    retention_days: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Scheduled 730-day retention job:
+    Anonymizes citizen accounts older than `retention_days` that have no recent complaints
+    or open grievances, preserving anonymized civic statistics and audit rows.
+    """
+    days = int(retention_days) if retention_days is not None else get_retention_days()
+    if days <= 0:
+        return {"anonymized_count": 0, "retention_days": days}
+
+    now_dt = utc_now(now)
+    now_str = format_utc(now_dt)
+    cutoff_str = format_utc(now_dt - timedelta(days=days))
+
+    anonymized_ids: list[int] = []
+    with closing(_db.get_connection()) as conn, conn:
+        candidates = conn.execute(
+            """
+            SELECT u.id
+            FROM users u
+            WHERE u.role = 'user'
+              AND u.anonymized_at IS NULL
+              AND COALESCE(u.created_at, '') <> ''
+              AND u.created_at < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM complaints c
+                  WHERE c.user_id = u.id
+                    AND c.is_deleted = 0
+                    AND (
+                        c.updated_at >= ?
+                        OR c.status NOT IN ('Resolved', 'Closed', 'Withdrawn')
+                    )
+              )
+            ORDER BY u.id ASC
+            """,
+            (cutoff_str, cutoff_str),
+        ).fetchall()
+
+        for row in candidates:
+            uid = int(row["id"])
+            _anonymize_user_in_conn(
+                conn,
+                uid,
+                f"Automated {days}-day retention policy anonymization",
+                now_str,
+                actor_label="system",
+            )
+            anonymized_ids.append(uid)
+
+    return {
+        "anonymized_count": len(anonymized_ids),
+        "anonymized_user_ids": anonymized_ids,
+        "retention_days": days,
+        "cutoff_utc": cutoff_str,
+    }
 
 
 def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
     """
-    Export ONLY the authenticated citizen's own profile (no password hashes/salts),
-    complaints, feedback, and complaint_supports in JSON or CSV.
+    Export only the authenticated citizen's own profile (without password hashes/salts),
+    complaints, feedback, and complaint supports in JSON or CSV.
     """
     require(actor, "export_own_data")
     uid = int(actor["id"])
@@ -113,7 +250,7 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
         ).fetchall()
 
     payload = {
-        "exported_at_utc": _utc_now(),
+        "exported_at_utc": format_utc(utc_now()),
         "retention_policy_days": get_retention_days(),
         "profile": dict(u_row),
         "complaints": [dict(r) for r in comp_rows],
@@ -126,6 +263,7 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
             "format": "json",
             "content": json.dumps(payload, indent=2),
             "filename": f"dpdp_export_user_{uid}.json",
+            "mime_type": "application/json",
             "data": payload,
         }
 
@@ -166,24 +304,17 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
         "format": "csv",
         "content": buf.getvalue(),
         "filename": f"dpdp_export_user_{uid}.csv",
+        "mime_type": "text/csv",
         "data": payload,
     }
 
 
 def anonymize_own_account(actor: dict | None, reason: str = "") -> dict[str, Any]:
-    """
-    Citizen Right-to-Erasure / Deletion Request:
-      - Permanently erases/anonymizes PII fields on users (username, full_name, phone, email, credentials)
-      - Deactivates account (is_active=0) & sets anonymized_at
-      - Scrubs free-text landmark/contact strings on complaints if needed while retaining anonymized
-        civic complaints & audit rows for public accountability and SLA integrity.
-    """
+    """Citizen right-to-erasure workflow preserving anonymized civic metrics."""
     require(actor, "export_own_data")
     uid = int(actor["id"])
     clean_reason = sanitize_text(reason or "", max_length=300, field_name="Deletion reason")
-    now_str = _utc_now()
-    anon_username = f"anon_user_{uid}_{secrets.token_hex(3)}"
-    rand_hash, rand_salt = hash_password(secrets.token_urlsafe(32))
+    now_str = format_utc(utc_now())
 
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute("SELECT id, username, role, is_active FROM users WHERE id = ?", (uid,)).fetchone()
@@ -192,49 +323,9 @@ def anonymize_own_account(actor: dict | None, reason: str = "") -> dict[str, Any
         if row["role"] != "user":
             raise PermissionError("Only citizen accounts may self-anonymize via this workflow.")
 
-        conn.execute(
-            """
-            UPDATE users
-            SET username = ?,
-                full_name = 'Anonymized Citizen',
-                password_hash = ?,
-                salt = ?,
-                phone = '',
-                email = '',
-                email_verified = 0,
-                email_notifications = 0,
-                in_app_notifications = 0,
-                is_active = 0,
-                anonymized_at = ?
-            WHERE id = ?
-            """,
-            (anon_username, rand_hash, rand_salt, now_str, uid),
+        return _anonymize_user_in_conn(
+            conn,
+            uid,
+            clean_reason or "Citizen DPDP account deletion request",
+            now_str,
         )
-        # Preserve anonymized complaints + department/district/status; scrub all personal address fields & DIGIPIN
-        conn.execute(
-            """
-            UPDATE complaints
-            SET location = 'Anonymized Area',
-                house_no = '',
-                street = '',
-                landmark = '',
-                digipin = '',
-                digipin_lat = NULL,
-                digipin_lon = NULL,
-                digipin_flagged = 0,
-                formatted_address = 'Anonymized Area',
-                updated_at = ?
-            WHERE user_id = ?
-            """,
-            (now_str, uid),
-        )
-        conn.execute(
-            """
-            INSERT INTO moderation_audit_log
-                (actor_id, actor_username, target_user_id, target_username, complaint_id, action, reason, created_at)
-            VALUES (?, ?, ?, ?, NULL, 'dpdp_account_anonymized', ?, ?)
-            """,
-            (uid, anon_username, uid, anon_username, clean_reason or "Citizen DPDP account deletion request", now_str),
-        )
-
-    return {"anonymized_user_id": uid, "anonymized_username": anon_username, "anonymized_at": now_str}

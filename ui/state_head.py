@@ -47,9 +47,8 @@ def render_state_head_page(user: dict) -> None:
     display_name = html.escape(str(user.get("full_name", user.get("username", ""))))
     render_html(
         f"""
-        <div class="cgs-top-line"></div>
         <h2 style="margin:0 0 4px;">State Head Governance Portal</h2>
-        <p class="cgs-muted" style="margin:0 0 24px;">
+        <p class="cgs-muted" style="margin:0 0 20px;">
             Logged in as <b>{display_name}</b> &nbsp;|&nbsp;
             Scope: <b>Statewide (Read-Only on Complaints)</b>
         </p>

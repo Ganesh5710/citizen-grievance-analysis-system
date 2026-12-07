@@ -1,0 +1,41 @@
+# Changelog
+
+All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
+
+## Security & Authentication
+- Switched password hashing in `core/security.py` to Argon2id (`argon2-cffi`) with transparent PBKDF2 legacy verification and automatic re-hash on successful login (`core/auth/sessions.py`).
+- Enforced password strength policy in `core/utils.py` (`validate_password_strength`: 8-128 chars, uppercase, lowercase, digit or symbol, rejects common weak passwords).
+- Added server-side input normalization and validation in `core/utils.py` and `core/auth/`:
+  - `username`: unique, `^[A-Za-z][A-Za-z0-9_]{2,19}$`.
+  - `full_name`: whitespace-trimmed and normalized to title case.
+  - `phone`: validated as 10-digit Indian mobile (`^[6-9]\d{9}$`).
+  - `email`: format-checked before persistence.
+- Enforced email OTP activation on public sign-up (`register(..., require_email=True)` sets `is_active=0, email_verified=0` until `verify_email_otp(..., "signup", ...)` succeeds).
+- Hardened password reset OTPs in `core/auth/passwords.py`: default 10-minute expiry (`CGS_RESET_CODE_TTL_MINUTES=10`), hourly request rate limiting, single-use redemption, and brute-force verification tracking/invalidation via `password_reset_rate_limits`.
+- Added Streamlit `st.secrets` fallback alongside environment variables in `core/config.py`.
+- Hardened public ticket lookup in `core/public_status.py` and `backend/routers/public.py`: non-sequential `CIV-XXXXXXXX` ticket IDs, separate transaction for rate-limit counters so failed attempts cannot roll back, per-`(client_key, ticket)` 15-minute lockout after 5 failures, and one generic error message so ticket existence is never leaked.
+- Escaped notification titles/bodies in `ui/shared/complaint_views.py` without unsafe HTML injection.
+
+## Privacy & Data Governance
+- Updated `get_privacy_notice_markdown()` in `core/privacy.py` to match implemented controls, add consent statement, right to correction, Grievance Officer contact (`CGS_GRIEVANCE_OFFICER_CONTACT`), and minors' data handling, and state "designed with the DPDP Act, 2023 in mind".
+- Implemented `purge_expired_personal_data()` (`730`-day default retention via `CGS_DATA_RETENTION_DAYS`) in `core/privacy.py` and scheduled it inside `scripts/run_escalations.py`.
+- Added optional `full_name` correction support in `update_own_preferences()` (`core/auth/sessions.py`) and the Notification/Profile Preferences UI.
+
+## UI Cleanup
+- Configured `.streamlit/config.toml` (`toolbarMode = "minimal"`, `gatherUsageStats = false`) and updated `ui/shared/styles.py` to hide Streamlit's default menu/footer/toolbar, suppress `"Press Enter to submit form"` overlap, remove tab focus outlines and `.cgs-top-line` gradient bars, unify font sizing, and add mobile breakpoints.
+- Removed the `"Public sign-up creates a Citizen account only."` banner and stale `CIV-2026-0001` placeholder IDs.
+- Simplified `app.py` landing tabs to `Login`, `Sign Up`, and `Track Ticket`, moving `Public Transparency` and `Privacy Notice` to secondary `?view=` routes linked from footer buttons.
+- Merged duplicate district and area transparency panels into a single view via `get_public_transparency_summary()` (`core/analytics_geo.py`) with a clear empty state and `< 5` complaint suppression.
+
+## Code Organization & Cleanup
+- Split oversized modules into cohesive packages under 1,000 lines per file:
+  - `core/auth.py` -> `core/auth/` (`helpers.py`, `sessions.py`, `passwords.py`, `staff.py`)
+  - `core/database.py` -> `core/database/` (`connection.py`, `schema.py`, `migrations.py`, `bootstrap.py`)
+  - `core/locations.py` -> `core/locations/` (`normalize.py`, `loaders.py`, `queries.py`, `jurisdictions.py`)
+  - `core/complaints.py` -> `core/complaints/` (`helpers.py`, `queries.py`, `submission.py`, `assignment.py`, `workflow.py`, `appeals_transfers.py`)
+  - `ui/shared.py` -> `ui/shared/` (`styles.py`, `complaint_views.py`, `complaint_controls.py`, `staff_dashboard.py`, `analytics_views.py`)
+  - `ui/super_admin.py` -> `ui/super_admin/` (`users_depts.py`, `models_oversight.py`)
+  - `ui/citizen.py` -> `ui/citizen/` (`submission_form.py`)
+- Centralized shared UTC timestamp and input helpers in `core/utils.py`.
+- Moved `clean_text` to `ml/features.py`, removed unreferenced legacy artifacts (`model/`, `outputs/`, `output.png`), removed unused dependencies (`langdetect`, `deep-translator`, `scikit-image`), and pinned all dependencies in `requirements.txt`.
+- Simplified `README.md` and added `tests/test_audit_fixes.py`.

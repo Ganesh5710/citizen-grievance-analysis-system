@@ -10,25 +10,13 @@ Super Admin monitoring & control:
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from core.config import get_env_float
 import core.database as _db
 from core.permissions import require
-from core.sla import parse_utc
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=timezone.utc)
-    return now.astimezone(timezone.utc)
-
-
-def _fmt_dt(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+from core.utils import format_utc as _fmt_dt, parse_utc, utc_now as _utc_now
 
 
 def run_unassigned_escalation_check(

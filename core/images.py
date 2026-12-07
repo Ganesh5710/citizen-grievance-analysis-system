@@ -8,7 +8,6 @@ Secure image attachment handling for complaints:
 """
 
 from contextlib import closing
-from datetime import datetime, timezone
 from io import BytesIO
 import os
 from pathlib import Path
@@ -19,6 +18,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 import core.database as _db
 from core.permissions import require
+from core.utils import utc_now_str as _utc_now
 
 MAX_IMAGES_PER_COMPLAINT = 3
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -27,8 +27,12 @@ MAX_IMAGE_DIMENSION = 1600
 
 def get_storage_backend() -> str:
     """Return configured image storage backend: 'local' (default), 'db', or 'gcs'."""
-    val = os.environ.get("STORAGE_BACKEND", "local").strip().lower()
-    return val if val in ("local", "db", "gcs") else "local"
+    raw = os.environ.get("STORAGE_BACKEND", "").strip().lower()
+    if raw in ("local", "db", "gcs"):
+        return raw
+    if os.environ.get("VERCEL"):
+        return "db"
+    return "local"
 
 
 def _upload_gcs_bytes(key: str, data: bytes, mime_type: str) -> bool:
@@ -73,10 +77,6 @@ def get_uploads_dir() -> Path:
     """Resolve uploads root directory (honors CGS_UPLOADS_DIR for isolated tests)."""
     override = os.environ.get("CGS_UPLOADS_DIR")
     return Path(override) if override else Path(__file__).parent.parent / "uploads"
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _sanitize_original_filename(filename: str | None) -> str:

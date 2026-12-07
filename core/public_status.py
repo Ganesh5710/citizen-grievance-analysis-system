@@ -1,11 +1,11 @@
 """
-Public unauthenticated ticket status lookup (rate-limited, zero PII) and QR helpers.
+Public unauthenticated ticket status lookup (rate-limited, temporary lockout, zero PII) and QR helpers.
 """
 
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import io
 import os
 import re
@@ -16,31 +16,14 @@ import qrcode
 
 import core.database as _db
 from core.security import sanitize_text
-
+from core.utils import format_utc, parse_utc, utc_now
 
 _GENERIC_LOOKUP_ERROR = (
     "No matching complaint found. Please check your Ticket ID and verification code "
     "(first 3 characters of registered email or last 4 digits of mobile)."
 )
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
-
-
-def _fmt_dt(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _parse_dt(val: str | None) -> datetime | None:
-    if not val:
-        return None
-    try:
-        return datetime.strptime(val.strip()[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+_FAIL_LOCK_THRESHOLD = 5
+_FAIL_LOCK_MINUTES = 15
 
 
 def get_public_lookup_rate_limit() -> int:
@@ -74,28 +57,28 @@ def generate_ticket_qr_png(incident_id: str, base_url: str | None = None) -> byt
     return buf.getvalue()
 
 
-def _check_and_bump_rate_limit(conn, client_key: str, now_dt: datetime) -> None:
+def _check_and_bump_rate_limit(conn, client_key: str, now_dt: datetime) -> str:
     limit = get_public_lookup_rate_limit()
     key = sanitize_text(client_key or "global", max_length=100, field_name="Client key") or "global"
     row = conn.execute(
         "SELECT attempt_count, window_start FROM public_status_rate_limits WHERE client_key = ?",
         (key,),
     ).fetchone()
-    now_str = _fmt_dt(now_dt)
+    now_str = format_utc(now_dt)
     if row is None:
         conn.execute(
             "INSERT INTO public_status_rate_limits (client_key, attempt_count, window_start) VALUES (?, 1, ?)",
             (key, now_str),
         )
-        return
+        return key
 
-    ws = _parse_dt(row["window_start"]) or now_dt
+    ws = parse_utc(row["window_start"]) or now_dt
     if now_dt - ws >= timedelta(hours=1):
         conn.execute(
             "UPDATE public_status_rate_limits SET attempt_count = 1, window_start = ? WHERE client_key = ?",
             (now_str, key),
         )
-        return
+        return key
 
     cnt = int(row["attempt_count"] or 0)
     if cnt >= limit:
@@ -103,6 +86,47 @@ def _check_and_bump_rate_limit(conn, client_key: str, now_dt: datetime) -> None:
     conn.execute(
         "UPDATE public_status_rate_limits SET attempt_count = ? WHERE client_key = ?",
         (cnt + 1, key),
+    )
+    return key
+
+
+def _assert_not_target_locked(conn, lock_key: str, now_dt: datetime) -> None:
+    row = conn.execute(
+        "SELECT attempt_count, window_start FROM public_status_rate_limits WHERE client_key = ?",
+        (lock_key,),
+    ).fetchone()
+    if row is None:
+        return
+    ws = parse_utc(row["window_start"]) or now_dt
+    if now_dt - ws >= timedelta(minutes=_FAIL_LOCK_MINUTES):
+        conn.execute("DELETE FROM public_status_rate_limits WHERE client_key = ?", (lock_key,))
+        return
+    if int(row["attempt_count"] or 0) >= _FAIL_LOCK_THRESHOLD:
+        raise ValueError("Too many public ticket lookup attempts. Please try again later.")
+
+
+def _record_target_failure(conn, lock_key: str, now_dt: datetime) -> None:
+    now_str = format_utc(now_dt)
+    row = conn.execute(
+        "SELECT attempt_count, window_start FROM public_status_rate_limits WHERE client_key = ?",
+        (lock_key,),
+    ).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO public_status_rate_limits (client_key, attempt_count, window_start) VALUES (?, 1, ?)",
+            (lock_key, now_str),
+        )
+        return
+    ws = parse_utc(row["window_start"]) or now_dt
+    if now_dt - ws >= timedelta(minutes=_FAIL_LOCK_MINUTES):
+        conn.execute(
+            "UPDATE public_status_rate_limits SET attempt_count = 1, window_start = ? WHERE client_key = ?",
+            (now_str, lock_key),
+        )
+        return
+    conn.execute(
+        "UPDATE public_status_rate_limits SET attempt_count = attempt_count + 1 WHERE client_key = ?",
+        (lock_key,),
     )
 
 
@@ -153,21 +177,26 @@ def lookup_public_status(
 ) -> dict[str, Any]:
     """
     Public unauthenticated status lookup by Ticket ID + last 4 digits of registered
-    mobile OR first 3 characters of registered email. Rate-limited; strips all PII,
-    remarks, officer names, photos, and internal staff notes.
+    mobile OR first 3 characters of registered email.
+    Enforces hourly rate limits, temporary 15-minute lockout after 5 failures,
+    and returns a single generic error message so ticket existence is never leaked.
     """
-    now_dt = _utc_now(now)
+    now_dt = utc_now(now)
     clean_ticket = sanitize_text(incident_id or "", max_length=40, field_name="Ticket ID").upper()
     clean_hint = (last4_contact or "").strip()
 
     with closing(_db.get_connection()) as conn, conn:
-        _check_and_bump_rate_limit(conn, client_key, now_dt)
+        norm_key = _check_and_bump_rate_limit(conn, client_key, now_dt)
+        lock_key = f"lock:{norm_key[:40]}:{clean_ticket[:40]}"
+        _assert_not_target_locked(conn, lock_key, now_dt)
 
     valid_hint = (len(clean_hint) == 4 and clean_hint.isdigit()) or len(clean_hint) == 3
     if len(clean_ticket) < 4 or not valid_hint:
+        with closing(_db.get_connection()) as conn, conn:
+            _record_target_failure(conn, lock_key, now_dt)
         raise ValueError(_GENERIC_LOOKUP_ERROR)
 
-    with closing(_db.get_connection()) as conn:
+    with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
             """
             SELECT c.id, c.incident_id, c.status, c.priority,
@@ -184,8 +213,11 @@ def lookup_public_status(
         ).fetchone()
 
         if row is None or not _matches_last4(row["phone"], row["email"], clean_hint):
+            _record_target_failure(conn, lock_key, now_dt)
+            conn.commit()
             raise ValueError(_GENERIC_LOOKUP_ERROR)
 
+        conn.execute("DELETE FROM public_status_rate_limits WHERE client_key = ?", (lock_key,))
         upd_rows = conn.execute(
             """
             SELECT field_name, new_status, new_value, created_at

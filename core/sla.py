@@ -4,37 +4,15 @@ SLA policies, due-date computation, escalation checks (Level 1 / Level 2),
 """
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import core.database as _db
 from core.permissions import require
 from core.security import sanitize_text
+from core.utils import format_utc as _fmt_dt, parse_utc, utc_now as _utc_now
 
 VALID_PRIORITIES = ("High", "Medium", "Low")
 AUTO_CLOSE_DAYS = 7
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=timezone.utc)
-    return now.astimezone(timezone.utc)
-
-
-def _fmt_dt(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def parse_utc(dt_str: str | None) -> datetime | None:
-    if not dt_str:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(dt_str, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
 
 
 def get_target_hours(conn, department_id: int, priority: str) -> int:

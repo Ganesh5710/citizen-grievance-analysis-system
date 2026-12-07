@@ -79,7 +79,12 @@ class TestPhase2IdentityOtpSessions(unittest.TestCase):
         self.assertEqual(u2["phone"], "+919876543210")
         self.assertTrue(u2.get("warning_duplicate_mobile"))
 
-        # Login with BOTH username and email works cleanly
+        # Account with require_email=True stays inactive until Email OTP is verified
+        self.assertIsNone(auth_mod.login("cit_e164_1", "Pass!2026"))
+        otp_signup = auth_mod.send_email_otp("cit.one@example.com", "signup", user_id=u1["id"])
+        auth_mod.verify_email_otp("cit.one@example.com", "signup", otp_signup["dev_otp"])
+
+        # Login with BOTH username and email works cleanly after verification
         by_user = auth_mod.login("cit_e164_1", "Pass!2026")
         by_email = auth_mod.login("cit.one@example.com", "Pass!2026")
         self.assertIsNotNone(by_user)
@@ -261,7 +266,10 @@ class TestPhase2IdentityOtpSessions(unittest.TestCase):
             "Status changed",
             deliver_now=False,
         )
-        deliv = notif_mod.deliver_pending_emails(smtp_sender=lambda to, s, b: sent_non_ess.append(to))
+        deliv = notif_mod.deliver_pending_emails(
+            smtp_sender=lambda to, s, b: sent_non_ess.append(to),
+            now=t0,
+        )
         self.assertEqual(deliv["sent"], 0)
         self.assertEqual(len(sent_non_ess), 0)
 

@@ -8,7 +8,7 @@ is disabled by default (`ENABLE_LLM_CHATBOT=1`) and gracefully falls back to rul
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 import re
 from typing import Any
 
@@ -16,15 +16,9 @@ from core.complaints import get_appeal_for_complaint, get_complaint_detail, get_
 from core.permissions import require
 from core.security import sanitize_text
 from core.sla import parse_utc
-
+from core.utils import utc_now
 
 _TICKET_PATTERN = re.compile(r"\b(?:CIV|INC)-(?:\d{4}-)?[A-Z0-9]{4,12}\b", re.IGNORECASE)
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(timezone.utc)
-    return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
 
 
 def _format_ticket_answer(actor: dict, comp: dict, now_dt: datetime) -> str:
@@ -87,7 +81,7 @@ def answer_citizen_query(
     if not clean_q:
         return {
             "reply": (
-                "Hello! Ask me about any of your Ticket IDs (for example `CIV-2026-0001`), "
+                "Hello! Ask me about any of your Ticket IDs (for example `CIV-A1B2C3D4`), "
                 "your pending complaints, SLA timelines, how to appeal or reopen a ticket, "
                 "or how priority and escalation work."
             ),
@@ -95,7 +89,7 @@ def answer_citizen_query(
             "mode": "rule_based",
         }
 
-    now_dt = _utc_now(now)
+    now_dt = utc_now(now)
     own_complaints = get_complaints(actor)
     by_inc = {str(c.get("incident_id", "")).upper(): c for c in own_complaints if c.get("incident_id")}
 
@@ -187,7 +181,7 @@ def answer_citizen_query(
         "reply": (
             "I can help with your own grievances! Try asking:\n"
             "- *What is the status of my complaints?*\n"
-            "- *Check ticket CIV-2026-0001*\n"
+            "- *Check ticket CIV-A1B2C3D4*\n"
             "- *When is my SLA due or why was it prioritized High?*\n"
             "- *How do I appeal or reopen a resolved complaint?*"
         ),
