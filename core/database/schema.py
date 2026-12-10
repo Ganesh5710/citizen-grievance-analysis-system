@@ -156,14 +156,6 @@ CREATE TABLE IF NOT EXISTS incident_groups (
     updated_at           TEXT DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS complaint_supports (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    complaint_id INTEGER NOT NULL REFERENCES complaints(id) ON DELETE CASCADE,
-    user_id      INTEGER NOT NULL REFERENCES users(id),
-    created_at   TEXT DEFAULT (datetime('now')),
-    UNIQUE(complaint_id, user_id)
-);
-
 CREATE TABLE IF NOT EXISTS complaints (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     incident_id      TEXT UNIQUE NOT NULL,
@@ -222,6 +214,14 @@ CREATE TABLE IF NOT EXISTS complaints (
     total_paused_seconds    INTEGER NOT NULL DEFAULT 0,
     created_at              TEXT DEFAULT (datetime('now')),
     updated_at              TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS complaint_supports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    complaint_id INTEGER NOT NULL REFERENCES complaints(id) ON DELETE CASCADE,
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    created_at   TEXT DEFAULT (datetime('now')),
+    UNIQUE(complaint_id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS complaint_updates (

@@ -32,11 +32,16 @@ _PG_ENGINES: dict[str, Any] = {}
 _SERIAL_ID_TABLES: frozenset[str] = frozenset({
     "departments", "wards", "countries", "states", "districts", "mandals",
     "towns_villages", "areas", "pincodes", "location_load_logs",
-    "sla_policies", "users", "complaints", "complaint_updates", "complaint_notes",
-    "complaint_images", "complaint_appeals", "notifications", "audit_logs",
-    "email_otps", "sessions", "email_send_logs", "incident_groups",
-    "jurisdiction_units", "user_jurisdictions", "village_coverage",
-    "review_queue", "duration_logs", "priority_feedback", "spam_logs",
+    "sla_policies", "users", "admin_jurisdictions", "complaints",
+    "complaint_supports", "complaint_updates", "complaint_notes",
+    "complaint_images", "complaint_feedback", "complaint_appeals",
+    "notifications", "audit_logs", "email_otps", "sessions",
+    "email_send_logs", "incident_groups", "jurisdiction_units",
+    "user_jurisdictions", "village_coverage", "review_queue",
+    "ml_models", "priority_rule_audit", "priority_feedback_log",
+    "duration_extraction_logs", "moderation_audit_log",
+    "password_reset_codes", "invite_tokens",
+    "duration_logs", "priority_feedback", "spam_logs",
 })
 
 # ---------------------------------------------------------------------------
