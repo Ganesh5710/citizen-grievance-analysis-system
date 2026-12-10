@@ -199,25 +199,26 @@ class _PgResultProxy:
     """sqlite3-compatible cursor wrapper for PostgreSQL SQLAlchemy results."""
 
     def __init__(self, result, *, rows_override: list[_DualRow] | None = None, lastrowid: int | None = None):
-        self._result = result
-        self._rows_override = rows_override
         self._idx = 0
-        self.lastrowid = lastrowid if lastrowid is not None else getattr(result, "lastrowid", None)
+        self.lastrowid = lastrowid
+        if rows_override is not None:
+            self._rows = list(rows_override)
+        elif result is not None and getattr(result, "returns_rows", False):
+            self._rows = [_DualRow(r) for r in result.mappings().all()]
+        else:
+            self._rows = []
 
     def fetchone(self):
-        if self._rows_override is not None:
-            if self._idx >= len(self._rows_override):
-                return None
-            row = self._rows_override[self._idx]
-            self._idx += 1
-            return row
-        r = self._result.mappings().first()
-        return _DualRow(r) if r is not None else None
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
 
     def fetchall(self):
-        if self._rows_override is not None:
-            return list(self._rows_override[self._idx:])
-        return [_DualRow(r) for r in self._result.mappings().all()]
+        rows = list(self._rows[self._idx:])
+        self._idx = len(self._rows)
+        return rows
 
 
 class PostgresConnectionAdapter:
