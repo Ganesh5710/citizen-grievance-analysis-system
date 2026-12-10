@@ -108,6 +108,7 @@ def translate_sqlite_ddl_for_postgres(ddl: str) -> str:
         ddl,
         flags=re.IGNORECASE,
     )
+    out = re.sub(r"\(\s*datetime\s*\(\s*'now'\s*\)\s*\)", "CURRENT_TIMESTAMP", out, flags=re.IGNORECASE)
     out = re.sub(r"\bdatetime\s*\(\s*'now'\s*\)", "CURRENT_TIMESTAMP", out, flags=re.IGNORECASE)
     out = re.sub(r"\bREAL\b", "DOUBLE PRECISION", out, flags=re.IGNORECASE)
     out = re.sub(r"\bBLOB\b", "BYTEA", out, flags=re.IGNORECASE)
@@ -240,7 +241,7 @@ class PostgresConnectionAdapter:
             raise
         except Exception as exc:
             raise DatabaseUnavailableError(
-                "Database is temporarily unavailable. Please verify PostgreSQL connectivity and retry."
+                f"Database is temporarily unavailable ({type(exc).__name__}). Please verify PostgreSQL connectivity and retry."
             ) from exc
 
     def execute(self, sql: str, params: tuple | list = ()):

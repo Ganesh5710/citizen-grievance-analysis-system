@@ -25,10 +25,10 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Lint with Ruff
-        run: ruff check geo core nlp ml analytics notifications ui scripts tests app.py
+        run: ruff check geo core nlp ml analytics notifications ui scripts tests backend api app.py
 
       - name: Syntax check all Python files
-        run: python -m compileall -q geo core nlp ml analytics notifications ui scripts tests app.py
+        run: python -m compileall -q geo core nlp ml analytics notifications ui scripts tests backend api app.py
 
       - name: Run full unit and security test suite
         env:
@@ -48,7 +48,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U cgs_user -d cgs_db"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
