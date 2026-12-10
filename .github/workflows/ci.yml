@@ -71,5 +71,19 @@ jobs:
         env:
           DATABASE_URL: postgresql+psycopg://cgs_user:cgs_ci_password@localhost:5432/cgs_db
         run: |
-          python -c "import core.database as d; d.init_db(); from core.health import get_health_status; h = get_health_status(); print(h); assert h['status'] == 'ok' and h['checks']['database']['backend'] == 'postgres'"
-          python scripts/run_escalations.py
+          python -c "
+          import traceback
+          try:
+              import core.database as d
+              d.init_db()
+              from core.health import get_health_status
+              h = get_health_status()
+              print(h)
+              assert h['status'] == 'ok' and h['checks']['database']['backend'] == 'postgres', h
+              import scripts.run_escalations as esc
+              assert esc.main() == 0
+          except Exception as exc:
+              tb = traceback.format_exc().replace('\n', ' | ')
+              print(f'::error::{type(exc).__name__}: {exc} :: {tb}')
+              raise
+          "
