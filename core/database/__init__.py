@@ -1,8 +1,11 @@
 """Database package: connection management, schema DDL, migrations, and seeding."""
 
 from .bootstrap import (
+    BOOTSTRAP_USER_SPECS,
+    bootstrap_app,
     has_pending_seed_password_reset,
     init_db,
+    reset_all_login_locks,
     seed_demo_accounts,
     seed_departments,
 )
@@ -49,6 +52,7 @@ from .schema import (
 )
 
 __all__ = [
+    "BOOTSTRAP_USER_SPECS",
     "DEFAULT_DB_PATH",
     "DEFAULT_SLA_HOURS",
     "DatabaseUnavailableError",
@@ -59,12 +63,14 @@ __all__ = [
     "_DEMO_ACCOUNT_SPECS",
     "_HYDERABAD_WARDS",
     "_SCHEMA_SQL",
+    "bootstrap_app",
     "get_connection",
     "get_database_backend",
     "get_database_url",
     "get_db_path",
     "has_pending_seed_password_reset",
     "init_db",
+    "reset_all_login_locks",
     "seed_demo_accounts",
     "seed_departments",
     "translate_dml_for_postgres",

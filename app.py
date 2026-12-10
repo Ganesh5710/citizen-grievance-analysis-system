@@ -5,6 +5,7 @@ Follows Streamlit's native Light / Dark / System theme.
 """
 
 from datetime import datetime, timezone
+import hashlib
 import html
 import importlib
 import secrets
@@ -36,9 +37,9 @@ from core.auth import (
     register,
     request_password_reset,
 )
+from core.config import get_secret_or_env, get_secret_or_env_bool
 import core.database as _db
 from core.health import get_health_status
-from core.locations import DEFAULT_LGD_CSV, DEFAULT_LOCATION_CSV, get_location_stats, load_all_default_locations, load_lgd_villages_csv
 from core.moderation import generate_captcha_challenge, is_captcha_enabled, verify_captcha_answer
 from core.privacy import get_privacy_notice_markdown
 from core.public_status import lookup_public_status
@@ -54,22 +55,22 @@ st.set_page_config(
 inject_shared_css()
 
 
-def _ensure_locations_bootstrapped() -> None:
-    """Auto-load official AP India Post pincodes & LGD villages once if empty/upgraded."""
-    if st.session_state.get("_locations_checked"):
-        return
-    try:
-        stats = get_location_stats()
-        if stats["states"] == 0 and DEFAULT_LOCATION_CSV.exists():
-            load_all_default_locations()
-        elif stats.get("towns_villages", 0) == 0 and DEFAULT_LGD_CSV.exists():
-            load_lgd_villages_csv(DEFAULT_LGD_CSV)
-    except Exception:
-        pass
-    st.session_state["_locations_checked"] = True
+@st.cache_resource
+def _run_startup_bootstrap(_db_url: str, _reset_locks_sig: str, _seed_sig: str) -> bool:
+    """Create tables, apply RESET_LOGIN_LOCKS if set, and idempotently seed role accounts once per startup."""
+    _db.bootstrap_app()
+    return True
 
 
-_ensure_locations_bootstrapped()
+def _ensure_app_bootstrapped() -> None:
+    """Run one-time cached startup bootstrap safely inside Streamlit Cloud or local runs."""
+    raw_seed = get_secret_or_env("SEED_PASSWORD", "")
+    seed_sig = hashlib.sha256(raw_seed.encode("utf-8")).hexdigest() if raw_seed else "unset"
+    reset_sig = "1" if get_secret_or_env_bool("RESET_LOGIN_LOCKS", False) else "0"
+    _run_startup_bootstrap(_db.get_database_url(), reset_sig, seed_sig)
+
+
+_ensure_app_bootstrapped()
 
 # ── Session state bootstrap (auth/data only — no theme state) ────────────────
 if "user" not in st.session_state:

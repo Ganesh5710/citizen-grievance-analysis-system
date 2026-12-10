@@ -15,9 +15,11 @@ from core.auth.helpers import (
     _USER_SELECT,
     _VALID_LANGS,
     _clear_failed_attempts,
+    _get_active_lock_expiry,
     _hydrate_user_in_conn,
     _logger,
     _record_failed_attempt,
+    _record_unknown_attempt,
     _row_to_user,
     _validate_contact_fields,
     _validate_registration_inputs,
@@ -118,17 +120,6 @@ def authenticate_user(
     now_dt = utc_now(now)
 
     with closing(get_connection()) as conn, conn:
-        attempt = conn.execute(
-            "SELECT locked_until FROM login_attempts WHERE lower(username) = lower(?)",
-            (clean_identifier,),
-        ).fetchone()
-        if attempt and attempt["locked_until"]:
-            locked_dt = parse_utc(attempt["locked_until"])
-            if locked_dt is not None and now_dt < locked_dt:
-                dummy_password_check(password)
-                mins = max(1, math.ceil((locked_dt - now_dt).total_seconds() / 60))
-                return None, f"Too many attempts, try again in {mins} minutes"
-
         row = conn.execute(
             _USER_SELECT
             + " WHERE lower(u.username) = lower(?) OR (u.email != '' AND lower(u.email) = lower(?))",
@@ -137,18 +128,21 @@ def authenticate_user(
 
         if row is None:
             dummy_password_check(password)
-            _record_failed_attempt(conn, clean_identifier, now_dt)
-            return None, "Wrong email or password"
+            unknown_err = _record_unknown_attempt(conn, now_dt)
+            return None, (unknown_err or "Wrong email or password")
+
+        acct_key = str(row["username"]).strip().lower()
+        email_key = str(row["email"] or "").strip().lower() if "email" in row.keys() else ""
+        row_locked_val = row["locked_until"] if "locked_until" in row.keys() else None
+        active_lock_dt = _get_active_lock_expiry(conn, acct_key, email_key, row_locked_val, now_dt)
+        if active_lock_dt is not None:
+            dummy_password_check(password)
+            mins = max(1, math.ceil((active_lock_dt - now_dt).total_seconds() / 60))
+            return None, f"Too many attempts, try again in {mins} minutes"
 
         if not verify_password(password, row["password_hash"], row["salt"]):
-            _record_failed_attempt(conn, clean_identifier, now_dt)
+            _record_failed_attempt(conn, acct_key, now_dt, email=email_key)
             return None, "Wrong email or password"
-
-        # If account was locked under another alias (e.g., username vs email), enforce expiry only after password check
-        row_locked = parse_utc(row["locked_until"]) if "locked_until" in row.keys() else None
-        if row_locked is not None and now_dt < row_locked:
-            mins = max(1, math.ceil((row_locked - now_dt).total_seconds() / 60))
-            return None, f"Too many attempts, try again in {mins} minutes"
 
         if not row["is_active"]:
             return None, "Account deactivated"
@@ -160,8 +154,7 @@ def authenticate_user(
                 (new_hash, new_salt, row["id"]),
             )
 
-        _clear_failed_attempts(conn, clean_identifier, row["email"] if "email" in row.keys() else "")
-        _clear_failed_attempts(conn, row["username"])
+        _clear_failed_attempts(conn, row["username"], email_key)
         return _hydrate_user_in_conn(conn, row), None
 
 

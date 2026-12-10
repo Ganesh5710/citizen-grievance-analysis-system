@@ -12,22 +12,46 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
+def _read_st_secret(key: str) -> str | None:
+    """Read key from st.secrets when Streamlit is active; return None safely otherwise."""
+    st_mod = sys.modules.get("streamlit")
+    if st_mod is None:
+        return None
+    try:
+        secrets_obj = getattr(st_mod, "secrets", None)
+        if secrets_obj is not None and key in secrets_obj:
+            secret_val = secrets_obj[key]
+            if secret_val is not None and str(secret_val) != "":
+                return str(secret_val)
+    except Exception:
+        return None
+    return None
+
+
 def _lookup_setting(key: str) -> str | None:
     val = os.environ.get(key)
     if val is not None and val != "":
         return val
-    # Only consult st.secrets when Streamlit is already active to avoid bare-mode warnings in CLI/tests.
-    st_mod = sys.modules.get("streamlit")
-    if st_mod is not None:
-        try:
-            secrets_obj = getattr(st_mod, "secrets", None)
-            if secrets_obj is not None and key in secrets_obj:
-                secret_val = secrets_obj[key]
-                if secret_val is not None and str(secret_val) != "":
-                    return str(secret_val)
-        except Exception:
-            return None
-    return None
+    return _read_st_secret(key)
+
+
+def get_secret_or_env(key: str, default: str = "") -> str:
+    """Read Streamlit st.secrets[key] first, falling back to environment variables."""
+    secret_val = _read_st_secret(key)
+    if secret_val is not None and secret_val != "":
+        return secret_val
+    env_val = os.environ.get(key)
+    if env_val is not None and env_val != "":
+        return env_val
+    return default
+
+
+def get_secret_or_env_bool(key: str, default: bool = False) -> bool:
+    """Read boolean setting from st.secrets[key] first, falling back to environment variables."""
+    val = get_secret_or_env(key, "")
+    if not val:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
 
 def get_env_str(key: str, default: str = "") -> str:

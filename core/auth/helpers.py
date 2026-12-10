@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta
+import math
 import re
 import sqlite3
 
@@ -287,11 +288,21 @@ def _validate_department_for_role(
     return None
 
 
-def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt: datetime) -> None:
+_UNKNOWN_LOGIN_LIMIT_KEY = "__global_unknown_attempts__"
+
+
+def _record_failed_attempt(
+    conn: sqlite3.Connection,
+    clean_username: str,
+    now_dt: datetime,
+    *,
+    email: str = "",
+) -> None:
     max_attempts = get_env_int("CGS_LOCKOUT_MAX_ATTEMPTS", 5)
     lock_minutes = get_env_int("CGS_LOCKOUT_MINUTES", 15)
     now_str = format_utc(now_dt)
-    key = clean_username.lower()
+    key = clean_username.strip().lower()
+    email_key = (email or "").strip().lower()
 
     attempt_row = conn.execute(
         "SELECT failed_count, locked_until FROM login_attempts WHERE lower(username) = ?",
@@ -319,11 +330,61 @@ def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt
         """,
         (key, new_count, locked_until_str, now_str),
     )
+    if email_key and email_key != key:
+        conn.execute("DELETE FROM login_attempts WHERE lower(username) = ?", (email_key,))
     conn.execute(
         "UPDATE users SET failed_login_attempts = ?, locked_until = ? "
         "WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
-        (new_count, locked_until_str, key, key),
+        (new_count, locked_until_str, key, email_key or key),
     )
+
+
+def _record_unknown_attempt(conn: sqlite3.Connection, now_dt: datetime) -> str | None:
+    """
+    Track attempts against nonexistent identifiers ONLY in a separate global rate-limit bucket
+    so bogus usernames never lock any real account.
+    """
+    max_unknown = get_env_int("CGS_UNKNOWN_LOGIN_MAX_ATTEMPTS", 25)
+    lock_minutes = get_env_int("CGS_LOCKOUT_MINUTES", 15)
+    now_str = format_utc(now_dt)
+
+    row = conn.execute(
+        "SELECT failed_count, locked_until, last_attempt_at FROM login_attempts WHERE lower(username) = ?",
+        (_UNKNOWN_LOGIN_LIMIT_KEY,),
+    ).fetchone()
+    prev_locked = parse_utc(row["locked_until"]) if row else None
+    if row and prev_locked is not None and now_dt < prev_locked:
+        mins = max(1, math.ceil((prev_locked - now_dt).total_seconds() / 60))
+        return f"Too many attempts, try again in {mins} minutes"
+
+    if row and prev_locked is not None and now_dt >= prev_locked:
+        new_count = 1
+    else:
+        last_dt = parse_utc(row["last_attempt_at"]) if row else None
+        if last_dt is not None and (now_dt - last_dt) >= timedelta(minutes=lock_minutes):
+            new_count = 1
+        else:
+            new_count = (int(row["failed_count"]) if row else 0) + 1
+
+    locked_until_str = None
+    if new_count >= max_unknown:
+        locked_until_str = format_utc(now_dt + timedelta(minutes=lock_minutes))
+        _logger.warning("Global unknown-identifier login rate limit reached (%d attempts).", new_count)
+
+    conn.execute(
+        """
+        INSERT INTO login_attempts (username, failed_count, locked_until, last_attempt_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(username) DO UPDATE SET
+            failed_count = excluded.failed_count,
+            locked_until = excluded.locked_until,
+            last_attempt_at = excluded.last_attempt_at
+        """,
+        (_UNKNOWN_LOGIN_LIMIT_KEY, new_count, locked_until_str, now_str),
+    )
+    if locked_until_str is not None:
+        return f"Too many attempts, try again in {lock_minutes} minutes"
+    return None
 
 
 def _clear_failed_attempts(conn: sqlite3.Connection, clean_username: str, email: str = "") -> None:
@@ -337,21 +398,57 @@ def _clear_failed_attempts(conn: sqlite3.Connection, clean_username: str, email:
         )
 
 
-def is_login_locked(username: str, now: datetime | None = None) -> bool:
-    """Return True if username or email is currently inside a login lockout window."""
-    if not isinstance(username, str) or not username.strip():
-        return False
-    key = username.strip().lower()
-    now_dt = utc_now(now)
-    with closing(get_connection()) as conn:
-        row = conn.execute(
+def _get_active_lock_expiry(
+    conn: sqlite3.Connection,
+    clean_username: str,
+    email: str,
+    row_locked_until: str | None,
+    now_dt: datetime,
+) -> datetime | None:
+    """Return latest unexpired lockout timestamp for an existing user, or None when unlocked."""
+    candidates: list[datetime] = []
+    parsed_user_lock = parse_utc(row_locked_until)
+    if parsed_user_lock is not None and now_dt < parsed_user_lock:
+        candidates.append(parsed_user_lock)
+
+    keys = [k for k in {clean_username.strip().lower(), (email or "").strip().lower()} if k]
+    for key in keys:
+        attempt = conn.execute(
             "SELECT locked_until FROM login_attempts WHERE lower(username) = ?",
             (key,),
         ).fetchone()
-    if row is None or not row["locked_until"]:
+        if attempt and attempt["locked_until"]:
+            parsed = parse_utc(attempt["locked_until"])
+            if parsed is not None and now_dt < parsed:
+                candidates.append(parsed)
+    return max(candidates) if candidates else None
+
+
+def is_login_locked(username: str, now: datetime | None = None) -> bool:
+    """Return True if an existing account (matched by username or email) is currently locked."""
+    if not isinstance(username, str) or not username.strip():
         return False
-    locked_dt = parse_utc(row["locked_until"])
-    return locked_dt is not None and now_dt < locked_dt
+    key = username.strip().lower()
+    if key == _UNKNOWN_LOGIN_LIMIT_KEY:
+        return False
+    now_dt = utc_now(now)
+    with closing(get_connection()) as conn:
+        user_row = conn.execute(
+            "SELECT username, email, locked_until FROM users WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
+            (key, key),
+        ).fetchone()
+        if user_row is None:
+            return False
+        return (
+            _get_active_lock_expiry(
+                conn,
+                user_row["username"],
+                user_row["email"] or "",
+                user_row["locked_until"],
+                now_dt,
+            )
+            is not None
+        )
 
 
 def dummy_password_check(password: str) -> None:

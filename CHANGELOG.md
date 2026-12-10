@@ -2,6 +2,19 @@
 
 All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
 
+## Unreleased — Streamlit Cloud Bootstrap & Per-Account Lockout Fix
+- **Startup Self-Bootstrap (`app.py`, `core/database/bootstrap.py`, `core/config.py`, `scripts/seed_users.py`):**
+  - Added `@st.cache_resource` cached startup bootstrap (`_run_startup_bootstrap()` -> `bootstrap_app()`) in `app.py` so Streamlit Cloud automatically creates schema tables, loads default location data, and creates/updates the 4 active, email-verified accounts (`superadmin@example.com`, `admin@example.com`, `officer@example.com`, `citizen@example.com`) using the same Argon2id `hash_password()` used at login.
+  - Added `get_secret_or_env()` and `get_secret_or_env_bool()` in `core/config.py` so `SEED_PASSWORD` and `RESET_LOGIN_LOCKS` read `st.secrets` first and fall back to environment variables; when `SEED_PASSWORD` is unset on an empty DB, generates one random password and prints it once to app logs (never in UI).
+  - Added one-time recovery flag `RESET_LOGIN_LOCKS="true"` at startup to clear `login_attempts`, `users.failed_login_attempts`, and `users.locked_until` when troubleshooting locked deployments (no-op when unset).
+  - Refactored `scripts/seed_users.py` to delegate to `core.database.bootstrap_app()` and support `--reset-passwords`.
+- **Per-Account Lockout & Split Auth Messages (`core/auth/helpers.py`, `core/auth/sessions.py`):**
+  - Fixed lockout key to normalize per existing account (`username` / `email` pair in `users` + `login_attempts`) rather than locking nonexistent identifiers.
+  - Routed attempts against nonexistent identifiers into a separate global limiter (`__global_unknown_attempts__`, `CGS_UNKNOWN_LOGIN_MAX_ATTEMPTS=25`) that never creates account locks or blocks real users.
+  - Enforced 15-minute expiry (`CGS_LOCKOUT_MINUTES=15`) checked on every attempt, resetting failed counters to `0` on successful login and keeping distinct errors: `"Wrong email or password"`, `"Account deactivated"`, and `"Too many attempts, try again in N minutes"`.
+- **Tests (`tests/test_bootstrap_and_lockout.py`, `tests/test_audit_fixes.py`, `tests/test_permissions.py`, `.env.example`):**
+  - Added `tests/test_bootstrap_and_lockout.py` covering double-run idempotent bootstrap on fresh SQLite DBs, all 4 role logins via `st.secrets`, 5-failure lockout + simulated timeout expiry + counter reset, unknown-username isolation, and `RESET_LOGIN_LOCKS`.
+
 ## Security & Authentication
 - Switched password hashing in `core/security.py` to Argon2id (`argon2-cffi`) with transparent PBKDF2 legacy verification and automatic re-hash on successful login (`core/auth/sessions.py`).
 - Enforced password strength policy in `core/utils.py` (`validate_password_strength`: 8-128 chars, uppercase, lowercase, digit or symbol, rejects common weak passwords).
