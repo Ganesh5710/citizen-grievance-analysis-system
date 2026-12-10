@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta
+import math
 import secrets
 import sqlite3
 
@@ -96,16 +97,23 @@ def register(
     return user_dict
 
 
-def login(username: str, password: str, now: datetime | None = None) -> dict | None:
+def authenticate_user(
+    username: str,
+    password: str,
+    now: datetime | None = None,
+) -> tuple[dict | None, str | None]:
     """
-    Authenticate user by username or email with lockout protection and transparent Argon2id re-hashing.
-    Returns None for invalid credentials, inactive accounts, or locked identifiers.
+    Authenticate user by username or email with 15-minute lockout protection.
+    Returns (user_dict, None) on success, or (None, safe_reason_message) on failure:
+      - "Wrong email or password" (generic so unknown email vs wrong password are indistinguishable)
+      - "Account deactivated" (only after password matches an inactive account)
+      - "Too many attempts, try again in N minutes"
     """
     if not isinstance(username, str) or not isinstance(password, str):
-        return None
+        return None, "Wrong email or password"
     clean_identifier = username.strip()
     if not clean_identifier or not password:
-        return None
+        return None, "Wrong email or password"
 
     now_dt = utc_now(now)
 
@@ -118,7 +126,8 @@ def login(username: str, password: str, now: datetime | None = None) -> dict | N
             locked_dt = parse_utc(attempt["locked_until"])
             if locked_dt is not None and now_dt < locked_dt:
                 dummy_password_check(password)
-                return None
+                mins = max(1, math.ceil((locked_dt - now_dt).total_seconds() / 60))
+                return None, f"Too many attempts, try again in {mins} minutes"
 
         row = conn.execute(
             _USER_SELECT
@@ -129,14 +138,20 @@ def login(username: str, password: str, now: datetime | None = None) -> dict | N
         if row is None:
             dummy_password_check(password)
             _record_failed_attempt(conn, clean_identifier, now_dt)
-            return None
+            return None, "Wrong email or password"
 
         if not verify_password(password, row["password_hash"], row["salt"]):
             _record_failed_attempt(conn, clean_identifier, now_dt)
-            return None
+            return None, "Wrong email or password"
+
+        # If account was locked under another alias (e.g., username vs email), enforce expiry only after password check
+        row_locked = parse_utc(row["locked_until"]) if "locked_until" in row.keys() else None
+        if row_locked is not None and now_dt < row_locked:
+            mins = max(1, math.ceil((row_locked - now_dt).total_seconds() / 60))
+            return None, f"Too many attempts, try again in {mins} minutes"
 
         if not row["is_active"]:
-            return None
+            return None, "Account deactivated"
 
         if needs_password_rehash(row["password_hash"]):
             new_hash, new_salt = hash_password(password)
@@ -145,9 +160,15 @@ def login(username: str, password: str, now: datetime | None = None) -> dict | N
                 (new_hash, new_salt, row["id"]),
             )
 
-        _clear_failed_attempts(conn, clean_identifier)
+        _clear_failed_attempts(conn, clean_identifier, row["email"] if "email" in row.keys() else "")
         _clear_failed_attempts(conn, row["username"])
-        return _hydrate_user_in_conn(conn, row)
+        return _hydrate_user_in_conn(conn, row), None
+
+
+def login(username: str, password: str, now: datetime | None = None) -> dict | None:
+    """Authenticate user by username or email, returning user dict on success or None on failure."""
+    user, _ = authenticate_user(username, password, now=now)
+    return user
 
 
 def change_own_password(user: dict | None, current_password: str, new_password: str) -> dict:

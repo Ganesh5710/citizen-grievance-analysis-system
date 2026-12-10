@@ -33,6 +33,7 @@ from core.auth.passwords import (
     request_password_reset,
 )
 from core.auth.sessions import (
+    authenticate_user,
     change_own_password,
     confirm_email_change,
     create_persistent_session,
@@ -85,6 +86,7 @@ __all__ = [
     "_validate_department_for_role",
     "_validate_registration_inputs",
     "_write_audit_log",
+    "authenticate_user",
     "change_own_password",
     "change_user_role",
     "confirm_email_change",

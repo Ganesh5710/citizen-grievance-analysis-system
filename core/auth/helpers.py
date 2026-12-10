@@ -289,7 +289,7 @@ def _validate_department_for_role(
 
 def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt: datetime) -> None:
     max_attempts = get_env_int("CGS_LOCKOUT_MAX_ATTEMPTS", 5)
-    lock_minutes = get_env_int("CGS_LOCKOUT_MINUTES", 5)
+    lock_minutes = get_env_int("CGS_LOCKOUT_MINUTES", 15)
     now_str = format_utc(now_dt)
     key = clean_username.lower()
 
@@ -326,14 +326,15 @@ def _record_failed_attempt(conn: sqlite3.Connection, clean_username: str, now_dt
     )
 
 
-def _clear_failed_attempts(conn: sqlite3.Connection, clean_username: str) -> None:
-    key = clean_username.lower()
-    conn.execute("DELETE FROM login_attempts WHERE lower(username) = ?", (key,))
-    conn.execute(
-        "UPDATE users SET failed_login_attempts = 0, locked_until = NULL "
-        "WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
-        (key, key),
-    )
+def _clear_failed_attempts(conn: sqlite3.Connection, clean_username: str, email: str = "") -> None:
+    keys = [k for k in {clean_username.strip().lower(), (email or "").strip().lower()} if k]
+    for key in keys:
+        conn.execute("DELETE FROM login_attempts WHERE lower(username) = ?", (key,))
+        conn.execute(
+            "UPDATE users SET failed_login_attempts = 0, locked_until = NULL "
+            "WHERE lower(username) = ? OR (email != '' AND lower(email) = ?)",
+            (key, key),
+        )
 
 
 def is_login_locked(username: str, now: datetime | None = None) -> bool:

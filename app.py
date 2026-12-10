@@ -29,10 +29,10 @@ if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-1
 
 from core.analytics_geo import get_public_transparency_summary
 from core.auth import (
+    authenticate_user,
     change_own_password,
     confirm_password_reset,
     is_session_expired,
-    login,
     register,
     request_password_reset,
 )
@@ -199,6 +199,9 @@ def render_auth_page() -> None:
                     f"Two-step Email OTP required for {pending_otp['role'].replace('_', ' ').upper()} "
                     f"({pending_otp['email']})."
                 )
+                dev_hint = st.session_state.get("staff_dev_otp_hint")
+                if dev_hint:
+                    st.caption(f"Console OTP (dev mode): `{dev_hint}`")
                 with st.form("staff_login_otp_form"):
                     otp_code = st.text_input("Enter 6-Digit Email OTP", max_chars=8, key="staff_otp_code")
                     c_ok, c_cancel = st.columns(2)
@@ -208,6 +211,7 @@ def render_auth_page() -> None:
                         cancel_otp = st.form_submit_button("Cancel")
                 if cancel_otp:
                     st.session_state.pop("pending_staff_otp", None)
+                    st.session_state.pop("staff_dev_otp_hint", None)
                     st.rerun()
                 if ok_otp:
                     from core.auth import create_persistent_session, verify_email_otp
@@ -217,6 +221,7 @@ def render_auth_page() -> None:
                         authed_user = pending_otp["user"]
                         authed_user["email_verified"] = True
                         st.session_state.pop("pending_staff_otp", None)
+                        st.session_state.pop("staff_dev_otp_hint", None)
                         st.session_state.user = authed_user
                         st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                         tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
@@ -235,7 +240,7 @@ def render_auth_page() -> None:
                     if not username or not password:
                         st.error("Please enter both email/username and password.")
                     else:
-                        user = login(username.strip(), password)
+                        user, login_err = authenticate_user(username.strip(), password)
                         if user:
                             from core.auth import create_persistent_session, requires_login_otp, send_email_otp
 
@@ -264,9 +269,7 @@ def render_auth_page() -> None:
                                 st.query_params["_sid"] = tok
                                 st.rerun()
                         else:
-                            st.error(
-                                "Invalid credentials, account is deactivated, or login is temporarily locked."
-                            )
+                            st.error(login_err or "Wrong email or password")
 
             with st.expander("Forgot Password? (One-Time Email Reset Code)"):
                 with st.form("req_reset_form"):

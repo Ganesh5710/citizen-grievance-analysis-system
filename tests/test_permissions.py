@@ -754,17 +754,19 @@ class TestCitizenGrievanceFullSuite(unittest.TestCase):
             if prev_db is not None:
                 os.environ["CGS_DB_PATH"] = prev_db
 
-        # Rate limiting: 5 failures lock for 5 minutes
+        # Rate limiting: 5 failures lock for 15 minutes
         lock_user = auth_mod.register("lock_victim", "Lock Victim", "RightPass@1")
         t0 = datetime(2026, 11, 28, 10, 0, 0, tzinfo=timezone.utc)
         for idx in range(5):
             self.assertIsNone(auth_mod.login("lock_victim", f"WrongPass{idx}", now=t0 + timedelta(seconds=idx)))
-        self.assertTrue(auth_mod.is_login_locked("lock_victim", now=t0 + timedelta(minutes=2)))
+        self.assertTrue(auth_mod.is_login_locked("lock_victim", now=t0 + timedelta(minutes=14)))
         # Even the right password is rejected while locked
-        self.assertIsNone(auth_mod.login("lock_victim", "RightPass@1", now=t0 + timedelta(minutes=3)))
-        # After 5 minutes lockout expires and right password works
-        self.assertFalse(auth_mod.is_login_locked("lock_victim", now=t0 + timedelta(minutes=6)))
-        self.assertIsNotNone(auth_mod.login("lock_victim", "RightPass@1", now=t0 + timedelta(minutes=6)))
+        u_locked, err_locked = auth_mod.authenticate_user("lock_victim", "RightPass@1", now=t0 + timedelta(minutes=14))
+        self.assertIsNone(u_locked)
+        self.assertIn("Too many attempts, try again in", err_locked)
+        # After 15 minutes lockout expires and right password works
+        self.assertFalse(auth_mod.is_login_locked("lock_victim", now=t0 + timedelta(minutes=16)))
+        self.assertIsNotNone(auth_mod.login("lock_victim", "RightPass@1", now=t0 + timedelta(minutes=16)))
 
         # 30-minute session timeout
         self.assertFalse(auth_mod.is_session_expired(t0, now=t0 + timedelta(minutes=29)))

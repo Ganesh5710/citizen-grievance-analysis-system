@@ -272,6 +272,85 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(c_after["house_no"], "")
         self.assertEqual(c_after["street"], "")
 
+    def test_split_login_messages_15m_lockout_and_attempt_reset(self):
+        # 1. Unknown email and wrong password share exact generic error
+        u_miss, err_miss = auth_mod.authenticate_user("unknown.person@example.com", "WrongPass@1")
+        self.assertIsNone(u_miss)
+        self.assertEqual(err_miss, "Wrong email or password")
+
+        user = auth_mod.register(
+            "split_user",
+            "Split Tester",
+            "SplitPass@2026",
+            email="split.tester@example.com",
+            require_email=False,
+        )
+        u_badpw, err_badpw = auth_mod.authenticate_user("split.tester@example.com", "WrongPass@1")
+        self.assertIsNone(u_badpw)
+        self.assertEqual(err_badpw, "Wrong email or password")
+
+        # 2. Failed counter clears on successful login
+        t0 = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+        for idx in range(3):
+            u, err = auth_mod.authenticate_user("split.tester@example.com", f"Wrong{idx}!", now=t0 + timedelta(seconds=idx))
+            self.assertIsNone(u)
+            self.assertEqual(err, "Wrong email or password")
+
+        ok_u, ok_err = auth_mod.authenticate_user("split.tester@example.com", "SplitPass@2026", now=t0 + timedelta(minutes=1))
+        self.assertIsNotNone(ok_u)
+        self.assertIsNone(ok_err)
+        with closing(db_mod.get_connection()) as conn:
+            row = conn.execute("SELECT failed_login_attempts, locked_until FROM users WHERE id = ?", (user["id"],)).fetchone()
+            la_cnt = conn.execute(
+                "SELECT COUNT(*) FROM login_attempts WHERE lower(username) IN ('split_user', 'split.tester@example.com')"
+            ).fetchone()[0]
+        self.assertEqual(row["failed_login_attempts"], 0)
+        self.assertIsNone(row["locked_until"])
+        self.assertEqual(la_cnt, 0)
+
+        # 3. 5 consecutive failures trigger 15-minute lockout with minute countdown
+        t1 = datetime(2026, 12, 10, 11, 0, 0, tzinfo=timezone.utc)
+        for idx in range(5):
+            u, err = auth_mod.authenticate_user("split.tester@example.com", f"BadTry{idx}!", now=t1 + timedelta(seconds=idx))
+            self.assertIsNone(u)
+            self.assertEqual(err, "Wrong email or password")
+        u_locked, err_locked = auth_mod.authenticate_user("split.tester@example.com", "SplitPass@2026", now=t1 + timedelta(minutes=2))
+        self.assertIsNone(u_locked)
+        self.assertRegex(err_locked, r"^Too many attempts, try again in \d+ minutes$")
+
+        # Automatically expires after 15 minutes and clears counters on login
+        u_after, err_after = auth_mod.authenticate_user("split.tester@example.com", "SplitPass@2026", now=t1 + timedelta(minutes=16))
+        self.assertIsNotNone(u_after)
+        self.assertIsNone(err_after)
+
+        # 4. Deactivated account message only shown after valid password
+        with closing(db_mod.get_connection()) as conn, conn:
+            conn.execute("UPDATE users SET is_active = 0 WHERE id = ?", (user["id"],))
+        _, err_inact_badpw = auth_mod.authenticate_user("split.tester@example.com", "WrongPass@1")
+        self.assertEqual(err_inact_badpw, "Wrong email or password")
+        _, err_inact_okpw = auth_mod.authenticate_user("split.tester@example.com", "SplitPass@2026")
+        self.assertEqual(err_inact_okpw, "Account deactivated")
+
+    def test_seed_users_random_password_and_idempotency(self):
+        import scripts.seed_users as seed_mod
+
+        created = seed_mod.seed_users(password="")
+        self.assertEqual(
+            set(created.keys()),
+            {"superadmin@example.com", "admin@example.com", "officer@example.com", "citizen@example.com"},
+        )
+        for email, pw in created.items():
+            self.assertGreaterEqual(len(pw), 12)
+            u, err = auth_mod.authenticate_user(email, pw)
+            self.assertIsNotNone(u, f"Seeded login failed for {email}: {err}")
+            self.assertIsNone(err)
+            self.assertTrue(u["is_active"])
+            self.assertTrue(u["email_verified"])
+
+        # Re-running script safely creates zero duplicates and keeps existing intact
+        again = seed_mod.seed_users(password="")
+        self.assertEqual(again, {})
+
 
 if __name__ == "__main__":
     unittest.main()

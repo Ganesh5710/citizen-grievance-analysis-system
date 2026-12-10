@@ -20,6 +20,7 @@ complaints.db-shm
 uploads/
 logs/
 backups/
+backup/
 
 # Jupyter
 .ipynb_checkpoints/

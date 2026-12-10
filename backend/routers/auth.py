@@ -20,11 +20,11 @@ from backend.deps import (
     set_session_cookie,
 )
 from core.auth import (
+    authenticate_user,
     change_own_password,
     confirm_password_reset,
     create_persistent_session,
     get_invite_token_info,
-    login,
     redeem_invite_token,
     register,
     request_password_reset,
@@ -120,11 +120,11 @@ def auth_captcha() -> dict[str, Any]:
 @router.post("/login")
 def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     ensure_locations_bootstrapped()
-    user = login(payload.username.strip(), payload.password)
+    user, login_err = authenticate_user(payload.username.strip(), payload.password)
     if not user:
         raise HTTPException(
             status_code=401,
-            detail="Invalid credentials, account is deactivated, or login is temporarily locked.",
+            detail=login_err or "Wrong email or password",
         )
 
     dev_id = payload.device_id or "web-browser"
