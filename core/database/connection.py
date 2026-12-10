@@ -42,7 +42,7 @@ _SERIAL_ID_TABLES: frozenset[str] = frozenset({
 # ---------------------------------------------------------------------------
 # Path & DATABASE_URL abstraction
 # ---------------------------------------------------------------------------
-DEFAULT_DB_PATH: Path = Path(__file__).parent.parent / "complaints.db"
+DEFAULT_DB_PATH: Path = Path(__file__).resolve().parent.parent.parent / "complaints.db"
 
 
 def get_database_url() -> str:
