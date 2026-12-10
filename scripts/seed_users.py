@@ -13,6 +13,7 @@ Password resolution:
 
 from __future__ import annotations
 
+import argparse
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -59,10 +60,11 @@ SEED_USER_SPECS: tuple[dict[str, str | None], ...] = (
 )
 
 
-def seed_users(password: str | None = None) -> dict[str, str]:
+def seed_users(password: str | None = None, *, reset_existing: bool = False) -> dict[str, str]:
     """
     Create missing accounts from SEED_USER_SPECS safely and idempotently.
-    Returns {email: password} for newly created accounts (empty dict if all already existed).
+    When reset_existing=True, updates password hashes for existing seeded accounts too.
+    Returns {email: password} for accounts whose passwords were set.
     """
     init_db()
     load_all_default_locations()
@@ -115,21 +117,43 @@ def seed_users(password: str | None = None) -> dict[str, str]:
 
             if existing is not None:
                 uid = int(existing["id"])
-                conn.execute(
-                    """
-                    UPDATE users
-                    SET is_active = 1,
-                        email_verified = 1,
-                        must_change_password = 0,
-                        failed_login_attempts = 0,
-                        locked_until = NULL,
-                        department_id = COALESCE(department_id, ?),
-                        district_id = COALESCE(district_id, ?),
-                        mandal_id = COALESCE(mandal_id, ?)
-                    WHERE id = ?
-                    """,
-                    (dept_id, u_dist, u_mnd, uid),
-                )
+                if reset_existing:
+                    pw_hash, pw_salt = hash_password(resolved_password)
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET password_hash = ?,
+                            salt = ?,
+                            is_active = 1,
+                            email_verified = 1,
+                            must_change_password = 0,
+                            failed_login_attempts = 0,
+                            locked_until = NULL,
+                            department_id = COALESCE(department_id, ?),
+                            district_id = COALESCE(district_id, ?),
+                            mandal_id = COALESCE(mandal_id, ?)
+                        WHERE id = ?
+                        """,
+                        (pw_hash, pw_salt, dept_id, u_dist, u_mnd, uid),
+                    )
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+                    created_creds[email] = resolved_password
+                else:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET is_active = 1,
+                            email_verified = 1,
+                            must_change_password = 0,
+                            failed_login_attempts = 0,
+                            locked_until = NULL,
+                            department_id = COALESCE(department_id, ?),
+                            district_id = COALESCE(district_id, ?),
+                            mandal_id = COALESCE(mandal_id, ?)
+                        WHERE id = ?
+                        """,
+                        (dept_id, u_dist, u_mnd, uid),
+                    )
                 conn.execute("DELETE FROM login_attempts WHERE lower(username) IN (?, ?)", (email, uname.lower()))
                 continue
 
@@ -172,7 +196,8 @@ def seed_users(password: str | None = None) -> dict[str, str]:
         for email, pw in created_creds.items():
             print(f"  {email}: {pw}")
     elif created_creds:
-        print(f"[seed_users] Created {len(created_creds)} account(s) using SEED_PASSWORD.")
+        action = "Set password on" if reset_existing else "Created"
+        print(f"[seed_users] {action} {len(created_creds)} account(s) using SEED_PASSWORD.")
     else:
         print("[seed_users] All seeded accounts already exist; verified active & unlocked.")
 
@@ -180,4 +205,11 @@ def seed_users(password: str | None = None) -> dict[str, str]:
 
 
 if __name__ == "__main__":
-    seed_users()
+    parser = argparse.ArgumentParser(description="Seed active role accounts from SEED_PASSWORD.")
+    parser.add_argument(
+        "--reset-passwords",
+        action="store_true",
+        help="Update passwords of existing seeded accounts to SEED_PASSWORD (or a generated password).",
+    )
+    args = parser.parse_args()
+    seed_users(reset_existing=args.reset_passwords)

@@ -351,6 +351,17 @@ class TestAuditFixes(unittest.TestCase):
         again = seed_mod.seed_users(password="")
         self.assertEqual(again, {})
 
+        # Reset mode updates existing seeded accounts with an explicit new password
+        updated = seed_mod.seed_users(password="ResetSeed@99", reset_existing=True)
+        self.assertEqual(
+            set(updated.keys()),
+            {"superadmin@example.com", "admin@example.com", "officer@example.com", "citizen@example.com"},
+        )
+        for email in updated:
+            u2, err2 = auth_mod.authenticate_user(email, "ResetSeed@99")
+            self.assertIsNotNone(u2, f"Reset login failed for {email}: {err2}")
+            self.assertIsNone(err2)
+
 
 if __name__ == "__main__":
     unittest.main()
