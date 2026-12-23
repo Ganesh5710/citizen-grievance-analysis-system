@@ -8,6 +8,10 @@ from .schema import DEFAULT_SLA_HOURS, _DEFAULT_DEPARTMENTS, _HYDERABAD_WARDS
 
 _logger = get_logger("database.migrations")
 
+def _is_postgres_conn(conn) -> bool:
+    return hasattr(conn, "_engine")
+
+
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {
         row["name"]
@@ -108,6 +112,13 @@ def _migrate_users(conn: sqlite3.Connection) -> None:
 
     ddl = _table_sql(conn, "users")
     if ddl and "'state_head'" not in ddl:
+        if _is_postgres_conn(conn):
+            conn.execute("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check")
+            conn.execute(
+                "ALTER TABLE users ADD CONSTRAINT users_role_check "
+                "CHECK (role IN ('user','employee','admin','super_admin','state_head'))"
+            )
+            return
         all_cols = sorted(_table_columns(conn, "users"))
         conn.execute("""
             CREATE TABLE users_new (
@@ -161,7 +172,11 @@ def _migrate_complaint_updates(conn: sqlite3.Connection) -> None:
             or "actor_label" not in cols
         )
     )
-    if not needs_rebuild:
+    if not needs_rebuild or _is_postgres_conn(conn):
+        if _is_postgres_conn(conn):
+            conn.execute("ALTER TABLE complaint_updates ALTER COLUMN employee_id DROP NOT NULL")
+        if "actor_label" not in cols:
+            conn.execute("ALTER TABLE complaint_updates ADD COLUMN actor_label TEXT NOT NULL DEFAULT ''")
         if "field_name" not in cols:
             conn.execute(
                 "ALTER TABLE complaint_updates ADD COLUMN field_name TEXT NOT NULL DEFAULT 'status'"
@@ -260,6 +275,17 @@ def _migrate_complaints(conn: sqlite3.Connection) -> None:
         )
     )
     if not needs_rebuild:
+        return
+    if _is_postgres_conn(conn):
+        conn.execute("ALTER TABLE complaints DROP CONSTRAINT IF EXISTS complaints_status_check")
+        conn.execute(
+            "ALTER TABLE complaints ADD CONSTRAINT complaints_status_check CHECK "
+            "(status IN ('Submitted','Awaiting Assignment','Pending','Assigned','In Progress','Paused','Resolved','Reopened','Closed','Withdrawn'))"
+        )
+        conn.execute("ALTER TABLE complaints DROP CONSTRAINT IF EXISTS complaints_escalation_level_check")
+        conn.execute(
+            "ALTER TABLE complaints ADD CONSTRAINT complaints_escalation_level_check CHECK (escalation_level IN (0, 1, 2, 3))"
+        )
         return
 
     _seed_departments_in_conn(conn)

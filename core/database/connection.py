@@ -9,6 +9,7 @@ import re
 import sqlite3
 import tempfile
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from core.config import get_env_int, get_secret_or_env
 from core.logging_setup import get_logger
@@ -43,7 +44,6 @@ _SERIAL_ID_TABLES: frozenset[str] = frozenset({
     "ml_models", "priority_rule_audit", "priority_feedback_log",
     "duration_extraction_logs", "moderation_audit_log",
     "password_reset_codes", "invite_tokens",
-    "duration_logs", "priority_feedback", "spam_logs",
 })
 
 # ---------------------------------------------------------------------------
@@ -153,18 +153,49 @@ class _DualRow(dict):
         return super().__getitem__(key)
 
 
+_LOCAL_PG_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1", "postgres", "db"})
+
+
 def _normalize_pg_url(url: str) -> str:
-    """Normalize postgres:// or postgresql:// URLs to SQLAlchemy's psycopg v3 driver."""
+    """Normalize Postgres URLs for SQLAlchemy psycopg v3 and enforce sslmode=require on remote hosts (Neon/Supabase)."""
     u = url.strip()
     if u.startswith("postgres://"):
-        return "postgresql+psycopg://" + u[len("postgres://"):]
-    if u.startswith("postgresql://"):
-        return "postgresql+psycopg://" + u[len("postgresql://"):]
-    return u
+        u = "postgresql+psycopg://" + u[len("postgres://"):]
+    elif u.startswith("postgresql://"):
+        u = "postgresql+psycopg://" + u[len("postgresql://"):]
+    try:
+        parsed = urlsplit(u)
+    except Exception:
+        return u
+    host = (parsed.hostname or "").strip().lower()
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    has_ssl = any(k.lower() == "sslmode" for k, _ in query_pairs)
+    env_ssl = get_secret_or_env("PGSSLMODE", "").strip()
+    if not has_ssl:
+        if env_ssl:
+            query_pairs.append(("sslmode", env_ssl))
+        elif host not in _LOCAL_PG_HOSTS:
+            query_pairs.append(("sslmode", "require"))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query_pairs), parsed.fragment))
+
+
+def _get_pg_connect_args(norm_url: str) -> dict[str, Any]:
+    """Build driver connect_args compatible with Neon & Supabase transaction/session poolers."""
+    args: dict[str, Any] = {}
+    try:
+        parsed = urlsplit(norm_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if port == 6543 or "pooler.supabase" in host:
+            # Supabase transaction-mode Supavisor/pgBouncer does not support prepared statements
+            args["prepare_threshold"] = None
+    except Exception:
+        pass
+    return args
 
 
 def _get_postgres_engine(url: str):
-    """Return a cached pooled SQLAlchemy Engine for a PostgreSQL URL."""
+    """Return a cached pooled SQLAlchemy Engine for a PostgreSQL URL (Neon/Supabase ready)."""
     norm_url = _normalize_pg_url(url)
     engine = _PG_ENGINES.get(norm_url)
     if engine is not None:
@@ -175,13 +206,17 @@ def _get_postgres_engine(url: str):
         raise DatabaseUnavailableError(
             "SQLAlchemy + psycopg driver required for PostgreSQL DATABASE_URL."
         ) from exc
-    engine = create_engine(
-        norm_url,
-        pool_pre_ping=True,
-        pool_size=get_env_int("DB_POOL_SIZE", 5),
-        max_overflow=get_env_int("DB_MAX_OVERFLOW", 10),
-        future=True,
-    )
+    connect_args = _get_pg_connect_args(norm_url)
+    engine_kwargs: dict[str, Any] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "pool_size": get_env_int("DB_POOL_SIZE", 5),
+        "max_overflow": get_env_int("DB_MAX_OVERFLOW", 10),
+        "future": True,
+    }
+    if connect_args:
+        engine_kwargs["connect_args"] = connect_args
+    engine = create_engine(norm_url, **engine_kwargs)
     _PG_ENGINES[norm_url] = engine
     return engine
 
@@ -206,9 +241,23 @@ def translate_dml_for_postgres(sql: str) -> str:
 class _PgResultProxy:
     """sqlite3-compatible cursor wrapper for PostgreSQL SQLAlchemy results."""
 
-    def __init__(self, result, *, rows_override: list[_DualRow] | None = None, lastrowid: int | None = None):
+    def __init__(
+        self,
+        result,
+        *,
+        rows_override: list[_DualRow] | None = None,
+        lastrowid: int | None = None,
+        rowcount_override: int | None = None,
+    ):
         self._idx = 0
         self.lastrowid = lastrowid
+        if rowcount_override is not None:
+            self.rowcount = int(rowcount_override)
+        elif result is not None and getattr(result, "rowcount", None) is not None:
+            self.rowcount = int(result.rowcount)
+        else:
+            self.rowcount = -1
+
         if rows_override is not None:
             self._rows = list(rows_override)
         elif result is not None and getattr(result, "returns_rows", False):
@@ -272,8 +321,61 @@ class PostgresConnectionAdapter:
             return _PgResultProxy(None, rows_override=[])
 
         if "SQLITE_MASTER" in upper_sql:
+            if "COUNT(" in upper_sql:
+                res = self._conn.execute(
+                    self._text(
+                        "SELECT COUNT(*) AS cnt FROM information_schema.tables "
+                        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+                    )
+                )
+                return _PgResultProxy(res)
+
             if "SELECT SQL" in upper_sql:
-                return _PgResultProxy(None, rows_override=[])
+                tbl_name = params[0] if params else ""
+                if not tbl_name:
+                    m_nm = re.search(r"name\s*=\s*'([^']+)'", clean_sql, flags=re.IGNORECASE)
+                    tbl_name = m_nm.group(1) if m_nm else ""
+                tbl_lower = str(tbl_name).lower()
+                col_res = self._conn.execute(
+                    self._text(
+                        "SELECT column_name, data_type, is_nullable "
+                        "FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :tbl "
+                        "ORDER BY ordinal_position"
+                    ),
+                    {"tbl": tbl_lower},
+                ).mappings().all()
+                if not col_res:
+                    return _PgResultProxy(None, rows_override=[], rowcount_override=0)
+                chk_res = self._conn.execute(
+                    self._text(
+                        "SELECT pg_get_constraintdef(c.oid) AS def "
+                        "FROM pg_catalog.pg_constraint c "
+                        "JOIN pg_catalog.pg_class t ON t.oid = c.conrelid "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+                        "WHERE n.nspname = 'public' AND t.relname = :tbl AND c.contype = 'c'"
+                    ),
+                    {"tbl": tbl_lower},
+                ).mappings().all()
+                parts = []
+                for cr in col_res:
+                    nn = " NOT NULL" if str(cr["is_nullable"]).upper() == "NO" else ""
+                    parts.append(f"{cr['column_name']} {cr['data_type'].upper()}{nn}")
+                for ch in chk_res:
+                    parts.append(str(ch["def"]))
+                synth_ddl = f"CREATE TABLE {tbl_lower} ({', '.join(parts)})"
+                return _PgResultProxy(None, rows_override=[_DualRow({"sql": synth_ddl})], rowcount_override=1)
+
+            if "SELECT NAME" in upper_sql and "NAME =" not in upper_sql and "NAME=" not in upper_sql:
+                res = self._conn.execute(
+                    self._text(
+                        "SELECT table_name AS name FROM information_schema.tables "
+                        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
+                        "ORDER BY table_name"
+                    )
+                )
+                return _PgResultProxy(res)
+
             tbl_name = params[0] if params else ""
             if not tbl_name:
                 m_nm = re.search(r"name\s*=\s*'([^']+)'", clean_sql, flags=re.IGNORECASE)
@@ -303,9 +405,10 @@ class PostgresConnectionAdapter:
         ):
             pg_with_ret = pg_sql.rstrip().rstrip(";") + " RETURNING id"
             res = self._conn.execute(self._text(pg_with_ret), bound)
+            raw_rc = getattr(res, "rowcount", None)
             first = res.mappings().first()
             last_id = int(first["id"]) if first and "id" in first and first["id"] is not None else None
-            return _PgResultProxy(res, rows_override=[], lastrowid=last_id)
+            return _PgResultProxy(res, rows_override=[], lastrowid=last_id, rowcount_override=raw_rc)
 
         return _PgResultProxy(self._conn.execute(self._text(pg_sql), bound))
 

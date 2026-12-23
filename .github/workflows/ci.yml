@@ -91,12 +91,14 @@ jobs:
       - name: Initialize PostgreSQL schema and verify health & escalation job
         env:
           DATABASE_URL: postgresql+psycopg://cgs_user:cgs_ci_password@localhost:5432/cgs_db
+          SEED_PASSWORD: CiTempSeed@2026!
         run: |
           python -c "
           import traceback
           try:
               import core.database as d
               d.init_db()
+              d.bootstrap_app()
               from core.health import get_health_status
               h = get_health_status()
               print(h)
@@ -108,3 +110,11 @@ jobs:
               print(f'::error::{type(exc).__name__}: {exc} :: {tb}')
               raise
           "
+
+      - name: Run unit test suite against PostgreSQL
+        env:
+          DATABASE_URL: postgresql+psycopg://cgs_user:cgs_ci_password@localhost:5432/cgs_db
+          SEED_PASSWORD: CiTempSeed@2026!
+          CGS_DAILY_SUBMISSION_LIMIT: "50"
+          CGS_SUBMISSION_COOLDOWN_SECONDS: "0"
+        run: python -m unittest discover -s tests -v

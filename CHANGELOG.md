@@ -2,6 +2,28 @@
 
 All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
 
+## Phase 0–6 Stability, Security, API Contracts & PostgreSQL Parity
+- **Phase 0 & 1 (Database Reset, Config, UTC Timestamps, Lockout & Bootstrap):**
+  - Dynamically resolved `DATABASE_URL` and `CGS_DB_PATH` inside `core/database/connection.py` via `get_secret_or_env()` (`st.secrets` -> `os.environ`) with writable temp fallback on read-only mounts; aligned `app.py` schema revision check with `_CGS_SCHEMA_REV`.
+  - Standardized UTC ISO 8601 (`%Y-%m-%dT%H:%M:%SZ`) formatting/parsing (`format_utc` / `parse_utc`) across auth, anomaly detection, moderation, and `time.gmtime` UTC logging (`core/logging_setup.py`).
+  - Included `locked_until` & `failed_login_attempts` in `_USER_SELECT`, stopped extending active locks on retry, synced admin/officer district+mandal+department bindings in `bootstrap_app()`, kept console OTP UI flows working, and added `"remove before launch"` label on `DEBUG_LOGIN`.
+- **Phase 2 (Startup Crashers & Portable ML Paths):**
+  - Pinned missing runtime packages (`matplotlib`, `numpy`, `pydantic`, `scipy`) in `requirements.txt` and moved `matplotlib` imports to lazy helpers in `core/reports.py` and `ml/trainer.py`.
+  - Stored project-relative POSIX paths in `ml/models/active_model.json` and `ml/trainer.py` metadata with cross-platform Windows backslash normalization in `ml/classifier.py` and `core/ml_service.py`.
+  - Updated `core/health.py` to check `active_model.json`, report `degraded` when `uploads_dir` is unwritable, and return HTTP `503` from `/api/health` when status is not `"ok"`.
+- **Phase 3 (Security, Jurisdiction/RBAC, Lifecycle, SLA, Privacy & Quota):**
+  - Blocked email self-verification bypass in `verify_user_email()` and UI, enforced case-insensitive `lower(username)` uniqueness, preserved caller's session on `change_own_password()`, hydrated `jurisdiction_units` consistently, and blocked empty-email staff logins from skipping staff OTP.
+  - Enforced mandal/district checks across `get_suggested_employee`, `review_withdrawal_request`, `transfer_complaint`, `update_complaint_location`, `remove_image`, `add_after_images`, `acknowledge_escalation`, `resolve_review_item`, `merge_complaints`, and `unmerge_complaint`.
+  - Scoped `super_admin` metrics, moderation logs, anomaly alerts, performance metrics, and notification inbox to own district; fixed `dist=1` vs `dist=10` substring bug in `get_audit_logs()`.
+  - Guarded terminal complaint statuses on assign/transfer/location/claim/accept, excluded `Withdrawn` across load counts & deactivation cascades, preserved `total_paused_seconds` on `due_at` recomputation, restored pre-pause status on `resume_complaint_sla`, reset `escalation_level=0` / `resolved_at=NULL` on `Upheld_Reopened`, notified citizens on SLA auto-close, and scrubbed all PII/media/OTP/log artifacts in `_anonymize_user_in_conn()` while refunding failed email quota slots.
+- **Phase 4 (FastAPI, Next.js & CI Contracts):**
+  - Fixed `/suggested-employees` missing actor, `/feedback` arguments, `GET /{id}` `ml_top_terms` list handling, `/merge` `duplicate_ids` list iteration, and `/weekly-summary` response typing.
+  - Replaced in-memory `_CAPTCHA_SALT` / `_PENDING_STAFF_LOGINS` with cross-worker HMAC-signed tokens (`CGS_AUTH_SECRET` or persisted DB key).
+  - Aligned `src/components/CitizenPortal.tsx` and `src/components/StaffPortal.tsx` (`complaint_id`, `"Confirmed Spam"`, `ml_suggested_department`, `predicted_volume`) and added `tsc --noEmit` + `next build` to `.github/workflows/ci.yml`.
+- **Phase 5 & 6 (E2E Proof & PostgreSQL Parity):**
+  - Added AppTest 4-role console-OTP login proof and end-to-end complaint lifecycle/export/privacy/lockout suite (`tests/test_phase5_e2e_proof.py`).
+  - Added remote `sslmode=require` + Supabase transaction pooler `prepare_threshold=None` support in `connection.py`, exposed `rowcount` on `_PgResultProxy`, removed nonexistent tables from `_SERIAL_ID_TABLES`, fixed `sqlite_master` introspection and Postgres-safe migrations (`docs/postgres_migration.md`), and expanded `.github/workflows/ci.yml` to run full tests on Postgres.
+
 ## Unreleased — Streamlit Cloud Login Diagnostics, Strict Secrets Bootstrap & OTP/Reset Clearing
 - **Safe `st.secrets` Lookup & Strict `SEED_PASSWORD` (`core/config.py`, `core/database/bootstrap.py`, `app.py`, `scripts/seed_users.py`):**
   - Updated `_read_st_secret()` to read via `st.secrets.get(key)` inside `try/except` so missing keys or `secrets.toml` files never crash.
