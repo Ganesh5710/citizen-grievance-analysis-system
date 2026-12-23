@@ -2,6 +2,10 @@
 
 All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
 
+## Unreleased — Remove Email & Mobile OTP Login Gate
+- **Direct Password Login (`core/auth/sessions.py`, `app.py`, `backend/routers/auth.py`, `src/components/AuthLanding.tsx`):**
+  - Updated `requires_login_otp()` to return `False` for all roles (`state_head`, `super_admin`, `admin`, `employee`, `user`) and removed the login OTP prompt/challenge gate (`staff_login_otp_form`, `pending_staff_otp`, `/api/auth/login/verify-otp`, and empty-email login block) so all accounts sign in directly with email/username + password (no email OTP or mobile OTP required on login).
+
 ## Phase 0–6 Stability, Security, API Contracts & PostgreSQL Parity
 - **Phase 0 & 1 (Database Reset, Config, UTC Timestamps, Lockout & Bootstrap):**
   - Dynamically resolved `DATABASE_URL` and `CGS_DB_PATH` inside `core/database/connection.py` via `get_secret_or_env()` (`st.secrets` -> `os.environ`) with writable temp fallback on read-only mounts; aligned `app.py` schema revision check with `_CGS_SCHEMA_REV`.

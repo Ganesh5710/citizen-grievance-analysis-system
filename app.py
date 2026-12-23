@@ -212,90 +212,30 @@ def render_auth_page() -> None:
             if not get_secret_or_env("SEED_PASSWORD", "").strip():
                 st.error("SEED_PASSWORD is not set in Secrets")
 
-            pending_otp = st.session_state.get("pending_staff_otp")
-            if pending_otp:
-                st.info(
-                    f"Verification code required for {pending_otp['role'].replace('_', ' ').upper()} "
-                    f"({pending_otp['email']})."
-                )
-                dev_hint = st.session_state.get("staff_dev_otp_hint")
-                if dev_hint:
-                    st.caption(f"Console OTP (dev mode): `{dev_hint}`")
-                with st.form("staff_login_otp_form"):
-                    otp_code = st.text_input("Enter 6-Digit Email OTP", max_chars=8, key="staff_otp_code")
-                    c_ok, c_cancel = st.columns(2)
-                    with c_ok:
-                        ok_otp = st.form_submit_button("Verify & Complete Login", type="primary")
-                    with c_cancel:
-                        cancel_otp = st.form_submit_button("Cancel")
-                if cancel_otp:
-                    st.session_state.pop("pending_staff_otp", None)
-                    st.session_state.pop("staff_dev_otp_hint", None)
-                    st.rerun()
-                if ok_otp:
-                    if not otp_code.strip():
-                        st.error("Verification code required")
+            with st.form("login_form"):
+                username = st.text_input("Email or Username", key="login_username")
+                password = st.text_input("Password", type="password", key="login_password")
+                submitted = st.form_submit_button("Login", type="primary")
+
+            if submitted:
+                if not username or not password:
+                    st.error("Please enter both email/username and password.")
+                else:
+                    user, login_err = authenticate_user(username.strip(), password)
+                    if user:
+                        from core.auth import create_persistent_session
+
+                        dev_id = st.session_state.setdefault("_client_device_id", "web-browser")
+                        st.session_state.pop("pending_staff_otp", None)
+                        st.session_state.pop("staff_dev_otp_hint", None)
+                        st.session_state.user = user
+                        st.session_state["last_activity_utc"] = utc_now_str()
+                        tok = create_persistent_session(user["id"], device_id=dev_id)
+                        st.session_state["session_token"] = tok
+                        st.query_params["_sid"] = tok
+                        st.rerun()
                     else:
-                        from core.auth import create_persistent_session, verify_email_otp
-
-                        try:
-                            verify_email_otp(pending_otp["email"], "login_staff", otp_code.strip())
-                            authed_user = pending_otp["user"]
-                            authed_user["email_verified"] = True
-                            st.session_state.pop("pending_staff_otp", None)
-                            st.session_state.pop("staff_dev_otp_hint", None)
-                            st.session_state.user = authed_user
-                            st.session_state["last_activity_utc"] = utc_now_str()
-                            tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
-                            st.session_state["session_token"] = tok
-                            st.query_params["_sid"] = tok
-                            st.rerun()
-                        except ValueError as exc:
-                            st.error(str(exc))
-            else:
-                with st.form("login_form"):
-                    username = st.text_input("Email or Username", key="login_username")
-                    password = st.text_input("Password", type="password", key="login_password")
-                    submitted = st.form_submit_button("Login", type="primary")
-
-                if submitted:
-                    if not username or not password:
-                        st.error("Please enter both email/username and password.")
-                    else:
-                        user, login_err = authenticate_user(username.strip(), password)
-                        if user:
-                            from core.auth import create_persistent_session, requires_login_otp, send_email_otp
-
-                            dev_id = st.session_state.setdefault("_client_device_id", "web-browser")
-                            if requires_login_otp(user, device_id=dev_id):
-                                if not (user.get("email") or "").strip():
-                                    st.error(
-                                        "Staff email OTP verification is required, but no official email is configured "
-                                        "for this account. Please contact your administrator."
-                                    )
-                                else:
-                                    try:
-                                        otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
-                                        st.session_state["pending_staff_otp"] = {
-                                            "user": user,
-                                            "email": user["email"],
-                                            "role": user["role"],
-                                            "device_id": dev_id,
-                                        }
-                                        if otp_info.get("dev_otp"):
-                                            st.session_state["staff_dev_otp_hint"] = otp_info["dev_otp"]
-                                        st.rerun()
-                                    except ValueError as exc:
-                                        st.error(str(exc))
-                            else:
-                                st.session_state.user = user
-                                st.session_state["last_activity_utc"] = utc_now_str()
-                                tok = create_persistent_session(user["id"], device_id=dev_id)
-                                st.session_state["session_token"] = tok
-                                st.query_params["_sid"] = tok
-                                st.rerun()
-                        else:
-                            st.error(login_err or "Wrong email or password")
+                        st.error(login_err or "Wrong email or password")
 
             with st.expander("Forgot Password? (One-Time Email Reset Code)"):
                 with st.form("req_reset_form"):

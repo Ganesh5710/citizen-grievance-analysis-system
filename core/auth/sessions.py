@@ -431,28 +431,7 @@ def requires_login_otp(
     device_id: str = "",
     now: datetime | None = None,
 ) -> bool:
-    """Require Email OTP on staff login according to role/interval/new-device policy."""
-    if not isinstance(user, dict) or not user.get("id"):
-        return False
-    role = user.get("role", "user")
-    if role in ("state_head", "super_admin", "admin"):
-        return True
-    if role == "employee":
-        last_otp = parse_utc(user.get("last_otp_at"))
-        if last_otp is None:
-            return True
-        if utc_now(now) - last_otp >= timedelta(days=7):
-            return True
-        clean_dev = (device_id or "").strip()
-        if clean_dev:
-            with closing(get_connection()) as conn:
-                seen = conn.execute(
-                    "SELECT 1 FROM sessions WHERE user_id = ? AND device_id = ? LIMIT 1",
-                    (int(user["id"]), clean_dev),
-                ).fetchone()
-            if seen is None:
-                return True
-        return False
+    """Login OTP verification is disabled; all roles sign in with password only."""
     return False
 
 

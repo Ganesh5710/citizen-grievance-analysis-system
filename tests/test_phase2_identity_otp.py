@@ -177,26 +177,21 @@ class TestPhase2IdentityOtpSessions(unittest.TestCase):
             "StrongEmp!2026",
         )
 
-        # state_head, super_admin, admin ALWAYS require login OTP
-        self.assertTrue(auth_mod.requires_login_otp(sh, device_id="devA", now=t0))
-        self.assertTrue(auth_mod.requires_login_otp(sa, device_id="devA", now=t0))
-        self.assertTrue(auth_mod.requires_login_otp(adm, device_id="devA", now=t0))
+        # Login OTP is disabled for all roles
+        self.assertFalse(auth_mod.requires_login_otp(sh, device_id="devA", now=t0))
+        self.assertFalse(auth_mod.requires_login_otp(sa, device_id="devA", now=t0))
+        self.assertFalse(auth_mod.requires_login_otp(adm, device_id="devA", now=t0))
+        self.assertFalse(auth_mod.requires_login_otp(emp, device_id="devA", now=t0))
 
-        # employee requires OTP initially, then NOT on same device within 14d, YES on new device or >14d
-        self.assertTrue(auth_mod.requires_login_otp(emp, device_id="devA", now=t0))
-        e_otp = auth_mod.send_email_otp(emp["email"], "login_staff", user_id=emp["id"], now=t0)
-        auth_mod.verify_email_otp(emp["email"], "login_staff", e_otp["dev_otp"], now=t0 + timedelta(seconds=30))
         tok_a = auth_mod.create_persistent_session(emp["id"], device_id="devA", now=t0 + timedelta(seconds=30))
         emp_refreshed = auth_mod.restore_session_from_token(tok_a, now=t0 + timedelta(minutes=5))
         self.assertIsNotNone(emp_refreshed)
         self.assertEqual(emp_refreshed["id"], emp["id"])
 
-        # Same device within 14 days -> OTP not required
+        # Same device, new device, and >14 days all log in without OTP
         self.assertFalse(auth_mod.requires_login_otp(emp_refreshed, device_id="devA", now=t0 + timedelta(days=5)))
-        # New device -> OTP required
-        self.assertTrue(auth_mod.requires_login_otp(emp_refreshed, device_id="devB", now=t0 + timedelta(days=5)))
-        # After 14 days on same device -> OTP required again
-        self.assertTrue(auth_mod.requires_login_otp(emp_refreshed, device_id="devA", now=t0 + timedelta(days=15)))
+        self.assertFalse(auth_mod.requires_login_otp(emp_refreshed, device_id="devB", now=t0 + timedelta(days=5)))
+        self.assertFalse(auth_mod.requires_login_otp(emp_refreshed, device_id="devA", now=t0 + timedelta(days=15)))
 
         # Logout revokes session
         auth_mod.revoke_session_token(tok_a, now=t0 + timedelta(minutes=10))

@@ -169,7 +169,7 @@ class Phase3SecurityWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(auth_mod.restore_session_from_token(tok_keep))
         self.assertIsNone(auth_mod.restore_session_from_token(tok_other))
 
-        # Staff with empty email is blocked at login (cannot bypass staff OTP step)
+        # Staff logs in directly with username + password without OTP verification
         emp_no_email = auth_mod.create_user_account(
             self.adm_m1, "emp_noemail", "Emp NoEmail", "EmpPass@2026", "employee",
             department_id=self.depts["Water"], district_id=1, mandal_id=1, email="",
@@ -179,8 +179,9 @@ class Phase3SecurityWorkflowTests(unittest.TestCase):
 
         client = TestClient(fastapi_app)
         resp = client.post("/api/auth/login", json={"username": "emp_noemail", "password": "EmpPass@2026"})
-        self.assertEqual(resp.status_code, 403)
-        self.assertIn("email", resp.json()["detail"].lower())
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["requires_otp"])
+        self.assertEqual(resp.json()["user"]["username"], "emp_noemail")
 
     def test_02_cross_mandal_admin_blocked_across_all_actions_and_super_admin_district_isolated(self) -> None:
         # Complaint in Mandal 1 (Guntur East) + another in Mandal 1 + complaint in District 10

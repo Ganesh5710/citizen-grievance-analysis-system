@@ -95,15 +95,11 @@ class Phase4ApiContractTests(unittest.TestCase):
         client_cit.post("/api/auth/register/verify-otp", json={"email": "cap.p4@example.com", "otp_code": reg.json()["dev_otp"]})
         self.assertEqual(client_cit.post("/api/auth/login", json={"username": "cit_cap_p4", "password": "StrongPass@2026"}).status_code, 200)
 
-        # 2. Signed staff challenge_token survives even if module reloads
+        # 2. Staff signs in directly without OTP challenge
         adm_l1 = client_adm.post("/api/auth/login", json={"username": "adm_p4api", "password": "AdmPass@2026"})
         self.assertEqual(adm_l1.status_code, 200, adm_l1.text)
-        self.assertTrue(adm_l1.json()["requires_otp"])
-        adm_v = client_adm.post(
-            "/api/auth/login/verify-otp",
-            json={"challenge_token": adm_l1.json()["challenge_token"], "otp_code": adm_l1.json()["dev_otp"]},
-        )
-        self.assertEqual(adm_v.status_code, 200, adm_v.text)
+        self.assertFalse(adm_l1.json()["requires_otp"])
+        self.assertEqual(adm_l1.json()["user"]["username"], "adm_p4api")
 
         # 3. Citizen creates two complaints; GET /{id} parses ml_top_terms as list without double json.loads error
         s1 = client_cit.post(

@@ -34,13 +34,11 @@ from core.auth import (
     redeem_invite_token,
     register,
     request_password_reset,
-    requires_login_otp,
     revoke_session_token,
     send_email_otp,
     update_own_preferences,
     verify_email_otp,
 )
-from core.auth.helpers import _USER_SELECT, _hydrate_user_in_conn
 from core.config import get_secret_or_env
 import core.database as _db
 from core.moderation import generate_captcha_challenge, is_captcha_enabled
@@ -104,11 +102,6 @@ class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=150)
     password: str = Field(..., min_length=1, max_length=256)
     device_id: str = "web-browser"
-
-
-class StaffOtpVerifyRequest(BaseModel):
-    challenge_token: str = Field(..., min_length=10)
-    otp_code: str = Field(..., min_length=4, max_length=12)
 
 
 class RegisterRequest(BaseModel):
@@ -183,31 +176,6 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         )
 
     dev_id = payload.device_id or "web-browser"
-    if requires_login_otp(user, device_id=dev_id):
-        if not (user.get("email") or "").strip():
-            raise HTTPException(
-                status_code=403,
-                detail="Staff email OTP verification is required, but no official email is configured on this account.",
-            )
-        otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
-        challenge_token = _sign_token_payload(
-            {
-                "kind": "staff_otp",
-                "uid": int(user["id"]),
-                "email": user["email"],
-                "device_id": dev_id,
-            },
-            ttl_seconds=600,
-        )
-        return {
-            "requires_otp": True,
-            "challenge_token": challenge_token,
-            "email": user["email"],
-            "role": user["role"],
-            "dev_otp": otp_info.get("dev_otp"),
-            "user": None,
-        }
-
     client_ip = request.client.host if request.client else ""
     tok = create_persistent_session(user["id"], device_id=dev_id, ip_address=client_ip)
     set_session_cookie(response, request, tok)
@@ -216,29 +184,6 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         "user": sanitize_user(user),
         "token": tok,
     }
-
-
-@router.post("/login/verify-otp")
-def auth_verify_staff_otp(payload: StaffOtpVerifyRequest, request: Request, response: Response) -> dict[str, Any]:
-    pending = _verify_signed_token(payload.challenge_token)
-    if not pending or pending.get("kind") != "staff_otp":
-        raise HTTPException(status_code=400, detail="Login OTP session expired. Please sign in again.")
-    res = verify_email_otp(pending["email"], "login_staff", payload.otp_code.strip())
-    if res.get("user_id") is not None and int(res["user_id"]) != int(pending["uid"]):
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
-    with closing(_db.get_connection()) as conn:
-        row = conn.execute(_USER_SELECT + " WHERE u.id = ? AND u.is_active = 1", (int(pending["uid"]),)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=401, detail="Account deactivated")
-        authed_user = sanitize_user(_hydrate_user_in_conn(conn, row)) or {}
-    client_ip = request.client.host if request.client else ""
-    tok = create_persistent_session(
-        authed_user["id"],
-        device_id=pending.get("device_id", "web-browser"),
-        ip_address=client_ip,
-    )
-    set_session_cookie(response, request, tok)
-    return {"user": authed_user, "token": tok}
 
 
 @router.post("/logout")

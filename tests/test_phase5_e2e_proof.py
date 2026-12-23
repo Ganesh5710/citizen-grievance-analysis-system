@@ -104,14 +104,14 @@ class TestPhase5EndToEndProof(unittest.TestCase):
         app_path = str(Path(__file__).resolve().parents[1] / "app.py")
 
         expected = [
-            ("superadmin@example.com", "super_admin", True),
-            ("admin@example.com", "admin", True),
-            ("officer@example.com", "employee", True),
-            ("citizen@example.com", "user", False),
+            ("superadmin@example.com", "super_admin"),
+            ("admin@example.com", "admin"),
+            ("officer@example.com", "employee"),
+            ("citizen@example.com", "user"),
         ]
 
         def _run_all():
-            for email, role, expects_otp in expected:
+            for email, role in expected:
                 at = AppTest.from_file(app_path, default_timeout=60)
                 at.secrets["SEED_PASSWORD"] = secret_pw
                 at.secrets["SMTP_MODE"] = "console"
@@ -124,15 +124,6 @@ class TestPhase5EndToEndProof(unittest.TestCase):
                 at.run(timeout=60)
                 self.assertEqual(len(at.exception), 0, f"Login error for {email}: {[e.message for e in at.exception]}")
                 self.assertEqual(len(at.error), 0, f"Unexpected error banner for {email}: {[e.value for e in at.error]}")
-
-                if expects_otp:
-                    dev_caps = [c.value for c in at.caption if "Console OTP" in c.value]
-                    self.assertTrue(dev_caps, f"Expected console OTP prompt for {email}")
-                    otp_code = dev_caps[0].split("`")[1].strip()
-                    at.text_input(key="staff_otp_code").set_value(otp_code)
-                    at.button[0].click()
-                    at.run(timeout=60)
-                    self.assertEqual(len(at.exception), 0, f"Dashboard error after OTP for {email}: {[e.message for e in at.exception]}")
 
                 user_state = at.session_state["user"]
                 self.assertIsNotNone(user_state, f"Session missing user for {email}")

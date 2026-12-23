@@ -68,15 +68,6 @@ export function AuthLanding({
   const [loginError, setLoginError] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
 
-  // Staff OTP state
-  const [pendingOtp, setPendingOtp] = useState<{
-    challenge_token: string;
-    email: string;
-    role: string;
-    dev_otp?: string | null;
-  } | null>(null);
-  const [otpCode, setOtpCode] = useState("");
-
   // Password reset state
   const [showReset, setShowReset] = useState(false);
   const [resetIdentifier, setResetIdentifier] = useState("");
@@ -150,11 +141,7 @@ export function AuthLanding({
     setLoginBusy(true);
     try {
       const res = await apiFetch<{
-        requires_otp: boolean;
-        challenge_token?: string;
-        email?: string;
-        role?: string;
-        dev_otp?: string | null;
+        requires_otp?: boolean;
         user: User | null;
       }>("/api/auth/login", {
         method: "POST",
@@ -164,41 +151,11 @@ export function AuthLanding({
           device_id: "web-browser",
         }),
       });
-      if (res.requires_otp && res.challenge_token) {
-        setPendingOtp({
-          challenge_token: res.challenge_token,
-          email: res.email || "",
-          role: res.role || "",
-          dev_otp: res.dev_otp,
-        });
-      } else if (res.user) {
+      if (res.user) {
         onAuthenticated(res.user);
       }
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "Login failed.");
-    } finally {
-      setLoginBusy(false);
-    }
-  };
-
-  const handleVerifyStaffOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pendingOtp) return;
-    setLoginError("");
-    setLoginBusy(true);
-    try {
-      const res = await apiFetch<{ user: User }>("/api/auth/login/verify-otp", {
-        method: "POST",
-        body: JSON.stringify({
-          challenge_token: pendingOtp.challenge_token,
-          otp_code: otpCode.trim(),
-        }),
-      });
-      onAuthenticated(res.user);
-    } catch (err) {
-      setLoginError(
-        err instanceof Error ? err.message : "OTP verification failed.",
-      );
     } finally {
       setLoginBusy(false);
     }
@@ -336,58 +293,6 @@ export function AuthLanding({
 
       {tab === "login" && (
         <div className="cgs-card p-6">
-          {pendingOtp ? (
-            <form onSubmit={handleVerifyStaffOtp} className="space-y-4">
-              <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 text-sm">
-                Two-step Email OTP required for{" "}
-                <strong>{pendingOtp.role.replace("_", " ").toUpperCase()}</strong>{" "}
-                ({pendingOtp.email}).
-                {pendingOtp.dev_otp && (
-                  <span className="ml-2 font-mono text-xs">
-                    [Console OTP: {pendingOtp.dev_otp}]
-                  </span>
-                )}
-              </div>
-              {loginError && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-500">
-                  {loginError}
-                </div>
-              )}
-              <div>
-                <label className="mb-1 block text-xs font-medium cgs-muted">
-                  6-Digit Email OTP
-                </label>
-                <input
-                  type="text"
-                  maxLength={8}
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value)}
-                  className="cgs-input"
-                  required
-                />
-              </div>
-              <div className="flex gap-2">
-                <button
-                  type="submit"
-                  disabled={loginBusy}
-                  className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  Verify &amp; Complete Login
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPendingOtp(null);
-                    setOtpCode("");
-                  }}
-                  className="rounded-lg border border-[var(--cgs-border)] px-4 py-2 text-sm font-medium"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          ) : (
-            <>
               <form onSubmit={handleLogin} className="space-y-4">
                 {loginError && (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-500">
@@ -539,8 +444,6 @@ export function AuthLanding({
                   </div>
                 )}
               </div>
-            </>
-          )}
         </div>
       )}
 

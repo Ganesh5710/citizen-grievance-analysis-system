@@ -270,25 +270,14 @@ class TestBootstrapAndLockout(unittest.TestCase):
             self.assertNotIn(test_pw, md_text)
             self.assertNotIn("$argon2", md_text)
 
-            # Staff login triggers console OTP prompt and rejects blank OTP cleanly
+            # Staff login succeeds directly without an OTP prompt
             at.text_input(key="login_username").set_value("admin@example.com")
             at.text_input(key="login_password").set_value(test_pw)
             at.button[0].click()
             at.run()
             self.assertEqual(len(at.error), 0, f"Unexpected UI error: {[e.value for e in at.error]}")
+            self.assertFalse([c.value for c in at.caption if "Console OTP" in c.value])
 
-            dev_caps = [c.value for c in at.caption if "Console OTP" in c.value]
-            self.assertTrue(dev_caps, "Expected dev-mode console OTP prompt for staff login")
-            otp_code = dev_caps[0].split("`")[1].strip()
-
-            at.text_input(key="staff_otp_code").set_value("")
-            at.button[0].click()
-            at.run()
-            self.assertIn("Verification code required", [e.value for e in at.error])
-
-            at.text_input(key="staff_otp_code").set_value(otp_code)
-            at.button[0].click()
-            at.run()
             self.assertIsNotNone(at.session_state["user"])
             self.assertEqual(at.session_state["user"]["email"], "admin@example.com")
             self.assertEqual(at.session_state["user"]["role"], "admin")
