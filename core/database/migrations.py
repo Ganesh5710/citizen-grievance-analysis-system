@@ -62,15 +62,10 @@ def _seed_sla_policies_in_conn(conn: sqlite3.Connection) -> None:
 
 
 def _compute_due_at_from(created_at_str: str | None, target_hours: int) -> str:
-    base_dt = datetime.now(timezone.utc)
-    if created_at_str:
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-            try:
-                base_dt = datetime.strptime(created_at_str, fmt).replace(tzinfo=timezone.utc)
-                break
-            except ValueError:
-                continue
-    return (base_dt + timedelta(hours=target_hours)).strftime("%Y-%m-%d %H:%M:%S")
+    from core.utils import format_utc, parse_utc
+
+    base_dt = parse_utc(created_at_str) or datetime.now(timezone.utc)
+    return format_utc(base_dt + timedelta(hours=target_hours))
 
 
 def _migrate_users(conn: sqlite3.Connection) -> None:

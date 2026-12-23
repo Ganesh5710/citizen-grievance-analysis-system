@@ -28,26 +28,28 @@ def utc_now(now: datetime | None = None) -> datetime:
 
 
 def format_utc(dt: datetime) -> str:
-    """Format a datetime as 'YYYY-MM-DD HH:MM:SS' in UTC."""
-    return utc_now(dt).strftime("%Y-%m-%d %H:%M:%S")
+    """Format a datetime in canonical ISO 8601 UTC ('YYYY-MM-DDTHH:MM:SSZ')."""
+    return utc_now(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def utc_now_str(now: datetime | None = None) -> str:
-    """Return current (or given) UTC timestamp formatted as 'YYYY-MM-DD HH:MM:SS'."""
+    """Return current (or given) UTC timestamp formatted as 'YYYY-MM-DDTHH:MM:SSZ'."""
     return format_utc(utc_now(now))
 
 
 def parse_utc(val: str | None) -> datetime | None:
-    """Parse 'YYYY-MM-DD HH:MM:SS' (or ISO prefix) into a UTC datetime, returning None if invalid."""
+    """Parse ISO 8601 / SQLite UTC timestamp strings (with space/T, microseconds, Z, or offset) to UTC datetime."""
     if not val or not isinstance(val, str):
         return None
     raw = val.strip()
-    if len(raw) < 19:
+    if not raw:
         return None
     try:
-        return datetime.strptime(raw[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S").replace(
-            tzinfo=timezone.utc
-        )
+        normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
     except ValueError:
         return None
 

@@ -8,7 +8,7 @@ Creates deduplicated alerts for matching District Admins and Super Admin.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -17,7 +17,7 @@ from sklearn.ensemble import IsolationForest
 from core.config import get_env_float, get_env_int
 import core.database as _db
 from core.permissions import require
-from core.utils import format_utc as _fmt_dt, utc_now as _utc_now
+from core.utils import format_utc as _fmt_dt, parse_utc as _parse_dt, utc_now as _utc_now
 
 
 def detect_anomalies(
@@ -42,8 +42,8 @@ def detect_anomalies(
     hist_start_dt = win_start_dt - timedelta(days=7)
 
     now_str = _fmt_dt(now_dt)
-    win_start_str = _fmt_dt(win_start_dt)
-    hist_start_str = _fmt_dt(hist_start_dt)
+    now_date_bound = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    hist_date_bound = (hist_start_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
     alerts: list[dict[str, Any]] = []
 
@@ -57,10 +57,11 @@ def detect_anomalies(
             JOIN departments d ON d.id = c.department_id
             LEFT JOIN districts dist ON dist.id = c.district_id
             WHERE c.is_deleted = 0
+              AND COALESCE(c.is_spam, 0) = 0
               AND c.created_at >= ?
               AND c.created_at <= ?
             """,
-            (hist_start_str, now_str),
+            (hist_date_bound, now_date_bound),
         ).fetchall()
 
         if not rows:
@@ -70,6 +71,9 @@ def detect_anomalies(
         n_hist_windows = max(1, (7 * 24) // win_h)
 
         for r in rows:
+            c_dt = _parse_dt(r["created_at"])
+            if c_dt is None or c_dt < hist_start_dt or c_dt > now_dt:
+                continue
             key = (r["district_id"], int(r["department_id"]))
             b = buckets.setdefault(key, {
                 "district_id": r["district_id"],
@@ -80,19 +84,14 @@ def detect_anomalies(
                 "demo_count": 0,
                 "hist_counts": np.zeros(n_hist_windows, dtype=float),
             })
-            c_ts = r["created_at"]
-            if c_ts >= win_start_str:
+            if c_dt >= win_start_dt:
                 b["current_count"] += 1
                 if r["is_demo_spike"]:
                     b["demo_count"] += 1
             else:
-                try:
-                    c_dt = datetime.strptime(c_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    slot = int((c_dt - hist_start_dt).total_seconds() // (win_h * 3600))
-                    if 0 <= slot < n_hist_windows:
-                        b["hist_counts"][slot] += 1.0
-                except Exception:
-                    pass
+                slot = int((c_dt - hist_start_dt).total_seconds() // (win_h * 3600))
+                if 0 <= slot < n_hist_windows:
+                    b["hist_counts"][slot] += 1.0
 
         dedup_cutoff = _fmt_dt(now_dt - timedelta(hours=win_h))
 

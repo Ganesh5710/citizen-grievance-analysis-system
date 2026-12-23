@@ -8,7 +8,7 @@ optional arithmetic CAPTCHA challenge, temporary spam block & Super Admin lift.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 import random
 import re
@@ -20,7 +20,7 @@ from core.config import PROJECT_ROOT, get_env_bool, get_env_int, get_env_str
 import core.database as _db
 from core.permissions import require
 from core.security import sanitize_text
-from core.utils import format_utc as _fmt_dt, utc_now as _utc_now
+from core.utils import format_utc as _fmt_dt, parse_utc as _parse_dt, utc_now as _utc_now
 
 _DEFAULT_RULES_PATH = PROJECT_ROOT / "config" / "moderation_rules.yaml"
 _LATIN_VOWELS = set("aeiouy")
@@ -144,7 +144,6 @@ def assess_submission_safety(
     Returns {'is_flagged': bool, 'reasons': list[str], 'queue_reason': str}.
     """
     now_dt = _utc_now(now)
-    now_str = _fmt_dt(now_dt)
     uid = int(actor["id"])
     rules = load_moderation_rules()
     thresh = rules.get("spam_thresholds") or {}
@@ -154,7 +153,8 @@ def assess_submission_safety(
         (uid,),
     ).fetchone()
     if u_row and u_row["spam_blocked_until"]:
-        if str(u_row["spam_blocked_until"]) > now_str:
+        blocked_dt = _parse_dt(str(u_row["spam_blocked_until"]))
+        if blocked_dt is not None and blocked_dt > now_dt:
             raise PermissionError(
                 f"Your account is temporarily blocked from submitting until {u_row['spam_blocked_until']} UTC "
                 "due to repeated confirmed spam. Contact a Super Admin."
@@ -162,7 +162,7 @@ def assess_submission_safety(
 
     daily_limit = get_env_int("CGS_DAILY_SUBMISSION_LIMIT", int(thresh.get("daily_limit", 10)))
     if daily_limit > 0:
-        day_start = now_dt.strftime("%Y-%m-%d 00:00:00")
+        day_start = now_dt.strftime("%Y-%m-%d")
         today_cnt = int(
             conn.execute(
                 "SELECT COUNT(*) FROM complaints WHERE user_id = ? AND created_at >= ?",
@@ -181,17 +181,14 @@ def assess_submission_safety(
             (uid,),
         ).fetchone()
         if last_row and last_row["created_at"]:
-            try:
-                last_dt = datetime.strptime(last_row["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            last_dt = _parse_dt(str(last_row["created_at"]))
+            if last_dt is not None:
                 elapsed = (now_dt - last_dt).total_seconds()
                 if 0 <= elapsed < cooldown_sec:
                     wait_s = int(cooldown_sec - elapsed) + 1
                     raise ValueError(
                         f"Please wait {wait_s} second(s) before submitting another complaint."
                     )
-            except ValueError as ve:
-                if "Please wait" in str(ve):
-                    raise
 
     reasons: list[str] = []
     gib_reason = detect_gibberish(clean_text, rules)

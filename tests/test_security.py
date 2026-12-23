@@ -115,6 +115,8 @@ class TestSecurityAndPlatform(unittest.TestCase):
         )
         cls.cit_a = auth_mod.register("sec_cit_a", "Citizen Alpha", "Pass@1234", phone="9999900001", email="alpha@example.com")
         cls.cit_b = auth_mod.register("sec_cit_b", "Citizen Beta", "Pass@1234", phone="9999900002", email="beta@example.com")
+        with db_mod.get_connection() as conn, conn:
+            conn.execute("UPDATE users SET email_verified = 1 WHERE id IN (?, ?)", (cls.cit_a["id"], cls.cit_b["id"]))
 
         cls.inc_d1 = comp_mod.submit_complaint(
             cls.cit_a,
@@ -314,6 +316,7 @@ class TestSecurityAndPlatform(unittest.TestCase):
         os.environ["EMAIL_DAILY_LIMIT"] = "10"
         try:
             with closing(db_mod.get_connection()) as conn, conn:
+                conn.execute("DELETE FROM email_send_logs")
                 for i in range(9):
                     self.assertTrue(
                         notif_mod.reserve_email_send_slot_in_conn(

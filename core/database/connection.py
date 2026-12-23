@@ -3,14 +3,16 @@ Database bootstrap: SQLite WAL + busy_timeout connection factory, schema init,
 migrations, Hyderabad wards seeding, SLA seeding, and hardened one-time account seeding.
 """
 
-from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 from typing import Any
 
+from core.config import get_env_int, get_secret_or_env
 from core.logging_setup import get_logger
+from core.utils import utc_now_str  # noqa: F401
 
 try:
     from sqlalchemy.exc import IntegrityError as _SAIntegrityError
@@ -50,15 +52,28 @@ _SERIAL_ID_TABLES: frozenset[str] = frozenset({
 DEFAULT_DB_PATH: Path = Path(__file__).resolve().parent.parent.parent / "complaints.db"
 
 
+def _ensure_writable_db_path(candidate: Path) -> Path:
+    """Ensure SQLite database directory is writable, falling back to temp storage on read-only mounts."""
+    try:
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        if os.access(candidate.parent, os.W_OK):
+            return candidate
+    except OSError:
+        pass
+    fallback = Path(tempfile.gettempdir()) / "cgs_runtime" / candidate.name
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 def get_database_url() -> str:
-    """Return configured DATABASE_URL, defaulting to local SQLite file path."""
-    override_path = os.environ.get("CGS_DB_PATH")
+    """Return configured DATABASE_URL dynamically via st.secrets/env, defaulting to writable SQLite path."""
+    override_path = get_secret_or_env("CGS_DB_PATH", "").strip()
     if override_path:
         return f"sqlite:///{override_path}"
-    env_url = os.environ.get("DATABASE_URL", "").strip()
+    env_url = get_secret_or_env("DATABASE_URL", "").strip()
     if env_url:
         return env_url
-    return f"sqlite:///{DEFAULT_DB_PATH}"
+    return f"sqlite:///{_ensure_writable_db_path(DEFAULT_DB_PATH)}"
 
 
 def get_database_backend(url: str | None = None) -> str:
@@ -70,14 +85,14 @@ def get_database_backend(url: str | None = None) -> str:
 
 
 def get_db_path() -> Path:
-    """Resolve SQLite DB path dynamically (honors CGS_DB_PATH and sqlite:/// URLs)."""
-    override = os.environ.get("CGS_DB_PATH")
+    """Resolve SQLite DB path dynamically (st.secrets/env CGS_DB_PATH, sqlite:/// URL, or writable default)."""
+    override = get_secret_or_env("CGS_DB_PATH", "").strip()
     if override:
-        return Path(override)
-    env_url = os.environ.get("DATABASE_URL", "").strip()
+        return _ensure_writable_db_path(Path(override))
+    env_url = get_secret_or_env("DATABASE_URL", "").strip()
     if env_url.lower().startswith("sqlite:///"):
-        return Path(env_url[len("sqlite:///"):])
-    return DEFAULT_DB_PATH
+        return _ensure_writable_db_path(Path(env_url[len("sqlite:///"):]))
+    return _ensure_writable_db_path(DEFAULT_DB_PATH)
 
 
 def translate_sql_placeholders(sql: str, params: tuple | list = ()) -> tuple[str, dict[str, Any]]:
@@ -115,17 +130,10 @@ def translate_sqlite_ddl_for_postgres(ddl: str) -> str:
     return out
 
 
-def utc_now_str(now: datetime | None = None) -> str:
-    """Return current UTC timestamp formatted as 'YYYY-MM-DD HH:MM:SS'."""
-    dt = now or datetime.now(timezone.utc)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
-DB_PATH: Path = get_db_path()
+def __getattr__(name: str) -> Any:
+    if name == "DB_PATH":
+        return get_db_path()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # ---------------------------------------------------------------------------
 # Connection factory
@@ -170,8 +178,8 @@ def _get_postgres_engine(url: str):
     engine = create_engine(
         norm_url,
         pool_pre_ping=True,
-        pool_size=int(os.environ.get("DB_POOL_SIZE", "5")),
-        max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+        pool_size=get_env_int("DB_POOL_SIZE", 5),
+        max_overflow=get_env_int("DB_MAX_OVERFLOW", 10),
         future=True,
     )
     _PG_ENGINES[norm_url] = engine
@@ -337,7 +345,9 @@ def get_connection() -> sqlite3.Connection | PostgresConnectionAdapter:
     if get_database_backend(url) == "postgres":
         return PostgresConnectionAdapter(url)
 
-    conn = sqlite3.connect(str(get_db_path()), timeout=10.0)
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")

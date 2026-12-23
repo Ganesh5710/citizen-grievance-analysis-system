@@ -147,6 +147,8 @@ class TestAuditFixes(unittest.TestCase):
             email="reset.citizen@example.com",
             require_email=False,
         )
+        with closing(db_mod.get_connection()) as conn, conn:
+            conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (user["id"],))
         auth_mod.request_password_reset("reset.citizen@example.com")
         with closing(db_mod.get_connection()) as conn:
             row = conn.execute(

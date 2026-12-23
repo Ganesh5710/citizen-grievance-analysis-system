@@ -36,7 +36,7 @@ from core.utils import (
     validate_password_strength,
     validate_username,
 )
-from notifications.service import _send_via_smtp
+from notifications.service import _send_via_smtp, reserve_email_send_slot_in_conn
 
 _RESET_MAX_VERIFY_ATTEMPTS = 5
 
@@ -46,9 +46,11 @@ def request_password_reset(
     *,
     now: datetime | None = None,
     smtp_sender=None,
-) -> str:
+    return_details: bool = False,
+) -> str | dict[str, str]:
     """
-    Request a single-use password reset code (default 10-minute TTL, rate-limited per identifier).
+    Request a single-use password reset code (default 10-minute TTL, rate-limited per user_id).
+    Requires email_verified = 1, respects SMTP_MODE, and reserves an essential email quota slot.
     Always returns the same generic confirmation message.
     """
     clean_id = sanitize_text(identifier_or_email or "", max_length=120, field_name="Account identifier").strip()
@@ -64,11 +66,25 @@ def request_password_reset(
     now_str = format_utc(now_dt)
     limit_per_hr = get_env_int("CGS_RESET_RATE_LIMIT_PER_HOUR", 5)
     key = clean_id.lower()
+    smtp_mode = get_env_str("SMTP_MODE", "console").strip().lower() or "console"
 
     with closing(get_connection()) as conn, conn:
+        user_row = conn.execute(
+            """
+            SELECT id, username, role, email, email_verified, is_active
+            FROM users
+            WHERE is_active = 1
+              AND email_verified = 1
+              AND (lower(username) = ? OR (email != '' AND lower(email) = ?))
+            ORDER BY id ASC LIMIT 1
+            """,
+            (key, key),
+        ).fetchone()
+
+        rl_key = f"user:{int(user_row['id'])}" if user_row is not None else f"anon:{key}"
         rl = conn.execute(
             "SELECT attempt_count, window_start FROM password_reset_rate_limits WHERE identifier = ?",
-            (key,),
+            (rl_key,),
         ).fetchone()
         if rl:
             win_dt = parse_utc(rl["window_start"]) or now_dt
@@ -77,31 +93,27 @@ def request_password_reset(
                     raise ValueError("Too many password reset requests. Please try again in an hour.")
                 conn.execute(
                     "UPDATE password_reset_rate_limits SET attempt_count = attempt_count + 1 WHERE identifier = ?",
-                    (key,),
+                    (rl_key,),
                 )
             else:
                 conn.execute(
                     "UPDATE password_reset_rate_limits SET attempt_count = 1, window_start = ? WHERE identifier = ?",
-                    (now_str, key),
+                    (now_str, rl_key),
                 )
         else:
             conn.execute(
                 "INSERT INTO password_reset_rate_limits (identifier, attempt_count, window_start) VALUES (?, 1, ?)",
-                (key, now_str),
+                (rl_key, now_str),
             )
 
-        user_row = conn.execute(
-            """
-            SELECT id, username, role, email, email_verified, is_active
-            FROM users
-            WHERE is_active = 1
-              AND (lower(username) = ? OR (email != '' AND lower(email) = ?))
-            ORDER BY id ASC LIMIT 1
-            """,
-            (key, key),
-        ).fetchone()
-
         if user_row is not None and user_row["email"]:
+            reserve_email_send_slot_in_conn(
+                conn,
+                user_row["email"],
+                purpose="password_reset",
+                is_essential=True,
+                now=now_dt,
+            )
             code = f"{secrets.randbelow(900000) + 100000:06d}"
             c_hash, c_salt = hash_password(code)
             exp_str = format_utc(now_dt + timedelta(minutes=ttl_mins))
@@ -121,18 +133,24 @@ def request_password_reset(
             code = ""
             user_row = None
 
+    dev_otp = ""
     if user_row is not None and code:
-        try:
-            sender = smtp_sender or _send_via_smtp
-            sender(
-                user_row["email"],
-                "Password Reset Code - Citizen Grievance Portal",
-                f"Your one-time password reset code is: {code}\n"
-                f"This code expires in {ttl_mins} minutes and can only be used once.",
-            )
-        except Exception as exc:
-            _logger.warning("Password reset email delivery failed for user_id=%s: %s", user_row["id"], exc)
+        if smtp_sender is not None or smtp_mode != "console":
+            try:
+                sender = smtp_sender or _send_via_smtp
+                sender(
+                    user_row["email"],
+                    "Password Reset Code - Citizen Grievance Portal",
+                    f"Your one-time password reset code is: {code}\n"
+                    f"This code expires in {ttl_mins} minutes and can only be used once.",
+                )
+            except Exception as exc:
+                _logger.warning("Password reset email delivery failed for user_id=%s: %s", user_row["id"], exc)
+        else:
+            dev_otp = code
 
+    if return_details:
+        return {"message": generic_msg, "dev_otp": dev_otp}
     return generic_msg
 
 

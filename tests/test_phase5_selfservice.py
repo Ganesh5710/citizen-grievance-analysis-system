@@ -125,6 +125,8 @@ class TestPhase5SelfService(unittest.TestCase):
 
         cls.cit1 = auth_mod.register("p5_citizen1", "Suresh Rao", "Pass@1234", email="suresh.p5@example.com")
         cls.cit2 = auth_mod.register("p5_citizen2", "Lakshmi Devi", "Pass@1234", email="lakshmi.p5@example.com")
+        with db_mod.get_connection() as conn, conn:
+            conn.execute("UPDATE users SET email_verified = 1 WHERE id IN (?, ?)", (cls.cit1["id"], cls.cit2["id"]))
 
     def _get_by_inc(self, inc_id: str) -> dict:
         return next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc_id)
@@ -172,7 +174,9 @@ class TestPhase5SelfService(unittest.TestCase):
         self.assertIsNotNone(auth_mod.login("p5_citizen1", "NewPass#2026"))
 
         # Rate limit check (CGS_RESET_RATE_LIMIT_PER_HOUR = 3)
-        auth_mod.register("p5_reset_rl", "Rate Limit User", "Pass@1234", email="ratelimit.p5@example.com")
+        rl_u = auth_mod.register("p5_reset_rl", "Rate Limit User", "Pass@1234", email="ratelimit.p5@example.com")
+        with db_mod.get_connection() as conn, conn:
+            conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (rl_u["id"],))
         for _ in range(3):
             auth_mod.request_password_reset("ratelimit.p5@example.com", now=t0, smtp_sender=fake_sender)
         with self.assertRaises(ValueError):

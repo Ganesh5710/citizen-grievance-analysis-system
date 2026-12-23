@@ -6,6 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import tempfile
+import time
 
 from core.config import PROJECT_ROOT, get_env_str
 
@@ -29,6 +30,7 @@ def get_logger(name: str = "cgs") -> logging.Logger:
                 "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
                 datefmt="%Y-%m-%dT%H:%M:%SZ",
             )
+            fmt.converter = time.gmtime
             handler: logging.Handler | None = None
             for candidate_dir in (log_dir, Path(tempfile.gettempdir()) / "cgs_logs"):
                 try:

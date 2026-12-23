@@ -295,6 +295,66 @@ class TestBootstrapAndLockout(unittest.TestCase):
 
         _preserve_local_modules(_run_ui)
 
+    def test_phase1_timestamps_lock_no_extend_admin_scope_and_reset_console_otp(self):
+        import time
+
+        from core.logging_setup import get_logger
+        from core.utils import format_utc, parse_utc
+
+        # Timestamp parser supports ISO 8601 (T/microseconds/Z) & SQLite space formats in UTC
+        dt_t = parse_utc("2026-12-23T13:16:23.654321Z")
+        dt_sp = parse_utc("2026-12-23 13:16:23")
+        self.assertIsNotNone(dt_t)
+        self.assertIsNotNone(dt_sp)
+        self.assertEqual(dt_t.tzinfo, timezone.utc)
+        self.assertEqual(format_utc(dt_sp), "2026-12-23T13:16:23Z")
+
+        lg = get_logger("phase1_test")
+        for h in lg.parent.handlers if lg.parent else []:
+            if h.formatter is not None:
+                self.assertIs(h.formatter.converter, time.gmtime)
+
+        test_pw = generate_temp_password(14)
+        db_mod.bootstrap_app(password=test_pw)
+
+        with closing(db_mod.get_connection()) as conn:
+            tbl_cnt = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()[0]
+            dept_cnt = conn.execute("SELECT COUNT(*) FROM departments WHERE is_active = 1").fetchone()[0]
+            sla_cnt = conn.execute("SELECT COUNT(*) FROM sla_policies").fetchone()[0]
+            adm = conn.execute("SELECT id, district_id, mandal_id, department_id FROM users WHERE username='admin'").fetchone()
+            off = conn.execute("SELECT id, district_id, mandal_id, department_id FROM users WHERE username='officer'").fetchone()
+            aj = conn.execute("SELECT district_id, department_id FROM admin_jurisdictions WHERE user_id=?", (adm["id"],)).fetchone()
+            uj = conn.execute("SELECT COUNT(*) FROM user_jurisdictions WHERE user_id=?", (adm["id"],)).fetchone()[0]
+
+        self.assertGreaterEqual(tbl_cnt, 40)
+        self.assertEqual(dept_cnt, 6)
+        self.assertEqual(sla_cnt, 18)
+        self.assertEqual((adm["district_id"], adm["mandal_id"], adm["department_id"]), (off["district_id"], off["mandal_id"], off["department_id"]))
+        self.assertIsNotNone(aj)
+        self.assertGreaterEqual(uj, 1)
+        self.assertFalse(db_mod.has_pending_seed_password_reset())
+
+        # Failed attempt WHILE locked must NOT extend locked_until
+        t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)
+        for idx in range(5):
+            auth_mod.authenticate_user("admin@example.com", "Wrong!1234", now=t0 + timedelta(seconds=idx))
+        with closing(db_mod.get_connection()) as conn:
+            lock_initial = conn.execute("SELECT locked_until FROM users WHERE id=?", (adm["id"],)).fetchone()["locked_until"]
+        auth_mod.authenticate_user("admin@example.com", "Wrong!1234", now=t0 + timedelta(minutes=8))
+        with closing(db_mod.get_connection()) as conn:
+            lock_after = conn.execute("SELECT locked_until FROM users WHERE id=?", (adm["id"],)).fetchone()["locked_until"]
+        self.assertEqual(lock_initial, lock_after)
+
+        # Password reset respects console OTP, email_verified=1, and per-user_id rate limit across username/email
+        reset_res = auth_mod.request_password_reset("admin", now=t0, return_details=True)
+        self.assertEqual(len(reset_res["dev_otp"]), 6)
+        for _ in range(4):
+            auth_mod.request_password_reset("admin@example.com", now=t0 + timedelta(minutes=1))
+        with self.assertRaisesRegex(ValueError, "Too many password reset requests"):
+            auth_mod.request_password_reset("admin", now=t0 + timedelta(minutes=2))
+
 
 if __name__ == "__main__":
     unittest.main()

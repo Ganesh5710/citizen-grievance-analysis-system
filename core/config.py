@@ -30,21 +30,20 @@ def _read_st_secret(key: str) -> str | None:
 
 
 def _lookup_setting(key: str) -> str | None:
+    """Resolve config key checking st.secrets first, then environment variables."""
+    secret_val = _read_st_secret(key)
+    if secret_val is not None and secret_val != "":
+        return secret_val
     val = os.environ.get(key)
     if val is not None and val != "":
         return val
-    return _read_st_secret(key)
+    return None
 
 
 def get_secret_or_env(key: str, default: str = "") -> str:
     """Read Streamlit st.secrets[key] first, falling back to environment variables."""
-    secret_val = _read_st_secret(key)
-    if secret_val is not None and secret_val != "":
-        return secret_val
-    env_val = os.environ.get(key)
-    if env_val is not None and env_val != "":
-        return env_val
-    return default
+    val = _lookup_setting(key)
+    return default if val is None or val == "" else val
 
 
 def get_secret_or_env_bool(key: str, default: bool = False) -> bool:

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import hashlib
 import html
 import importlib
+import importlib.util
+from pathlib import Path
 import secrets
 import sys
 
@@ -18,7 +20,16 @@ import streamlit as st
 # evict stale cached submodules before importing new symbols.
 _PRE_DB = sys.modules.get("core.database")
 _PRE_AUTH = sys.modules.get("core.auth")
-if (_PRE_DB is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != "2026-11-29-p4") or (
+_EXPECTED_SCHEMA_REV = None
+if _PRE_DB is not None:
+    _schema_spec = importlib.util.spec_from_file_location(
+        "_cgs_schema_probe", Path(__file__).resolve().parent / "core" / "database" / "schema.py"
+    )
+    if _schema_spec and _schema_spec.loader:
+        _schema_mod = importlib.util.module_from_spec(_schema_spec)
+        _schema_spec.loader.exec_module(_schema_mod)
+        _EXPECTED_SCHEMA_REV = getattr(_schema_mod, "_CGS_SCHEMA_REV", None)
+if (_PRE_DB is not None and _EXPECTED_SCHEMA_REV is not None and getattr(_PRE_DB, "_CGS_SCHEMA_REV", None) != _EXPECTED_SCHEMA_REV) or (
     _PRE_AUTH is not None and not hasattr(_PRE_AUTH, "confirm_password_reset")
 ):
     for _mod_name in list(sys.modules):
@@ -287,7 +298,10 @@ def render_auth_page() -> None:
                     r_id = st.text_input("Username or Registered Email", key="reset_req_id")
                     if st.form_submit_button("Send 10-Min Reset Code"):
                         try:
-                            msg = request_password_reset(r_id.strip())
+                            res = request_password_reset(r_id.strip(), return_details=True)
+                            msg = res["message"] if isinstance(res, dict) else str(res)
+                            if isinstance(res, dict) and res.get("dev_otp"):
+                                msg += f" [Console OTP: {res['dev_otp']}]"
                             st.info(msg)
                         except ValueError as exc:
                             st.error(str(exc))
@@ -306,10 +320,10 @@ def render_auth_page() -> None:
                             except ValueError as exc:
                                 st.error(str(exc))
 
-            # TEMPORARY DEBUG PANEL: remove before public launch.
+            # TEMPORARY DEBUG PANEL: remove before launch.
             if get_secret_or_env_bool("DEBUG_LOGIN", False):
                 diag = _db.get_bootstrap_diag_snapshot()
-                with st.expander("Login Diagnostics (Temporary Debug Panel)", expanded=True):
+                with st.expander("Login Diagnostics (Temporary Debug Panel — remove before launch)", expanded=True):
                     st.markdown(
                         f"- **bootstrap ran:** {'yes' if diag['bootstrap_ran'] else 'no'}\n"
                         f"- **SEED_PASSWORD detected:** {'yes' if diag['seed_password_detected'] else 'no'}\n"

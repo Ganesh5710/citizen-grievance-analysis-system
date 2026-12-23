@@ -271,13 +271,13 @@ def seed_departments() -> bool:
 
 
 def has_pending_seed_password_reset() -> bool:
-    """Return True if any seeded staff account still has must_change_password = 1."""
-    usernames = [spec[0] for spec in _DEMO_ACCOUNT_SPECS]
+    """Return True if any bootstrapped account still has must_change_password = 1."""
+    usernames = [str(spec["username"]) for spec in BOOTSTRAP_USER_SPECS]
     placeholders = ",".join("?" for _ in usernames)
     with closing(get_connection()) as conn:
         count = conn.execute(
-            f"SELECT COUNT(*) FROM users WHERE username IN ({placeholders}) AND must_change_password = 1",
-            tuple(usernames),
+            f"SELECT COUNT(*) FROM users WHERE lower(username) IN ({placeholders}) AND must_change_password = 1",
+            tuple(u.lower() for u in usernames),
         ).fetchone()[0]
     return count > 0
 
@@ -295,7 +295,7 @@ BOOTSTRAP_USER_SPECS: tuple[dict[str, str | None], ...] = (
         "full_name": "Mandal Admin",
         "email": "admin@example.com",
         "role": "admin",
-        "department": None,
+        "department": "Water",
     },
     {
         "username": "officer",
@@ -383,7 +383,7 @@ def get_bootstrap_diag_snapshot() -> dict:
             email = str(spec["email"]).lower()
             uname = str(spec["username"]).lower()
             row = conn.execute(
-                "SELECT email, username, role, is_active FROM users "
+                "SELECT email, username, role, is_active, locked_until FROM users "
                 "WHERE lower(email) = ? OR lower(username) = ? LIMIT 1",
                 (email, uname),
             ).fetchone()
@@ -393,10 +393,11 @@ def get_bootstrap_diag_snapshot() -> dict:
                         "email": row["email"] or email,
                         "role": row["role"],
                         "is_active": int(row["is_active"]),
+                        "locked_until": row["locked_until"] or "",
                     }
                 )
             else:
-                seeded_rows.append({"email": email, "role": "missing", "is_active": 0})
+                seeded_rows.append({"email": email, "role": "missing", "is_active": 0, "locked_until": ""})
 
     return {
         "bootstrap_ran": _BOOTSTRAP_RAN,
@@ -587,6 +588,19 @@ def bootstrap_app(
                 )
                 uid = int(cur.lastrowid)
                 seeded_creds[email] = raw_pw
+
+            if role == "admin" and u_dist is not None:
+                has_aj = conn.execute(
+                    "SELECT 1 FROM admin_jurisdictions WHERE user_id = ? AND district_id = ? "
+                    "AND (department_id = ? OR (department_id IS NULL AND ? IS NULL))",
+                    (uid, u_dist, dept_id, dept_id),
+                ).fetchone()
+                if has_aj is None:
+                    conn.execute(
+                        "INSERT INTO admin_jurisdictions (user_id, district_id, department_id, created_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (uid, u_dist, dept_id, now_str),
+                    )
 
             if role in ("super_admin", "admin", "employee") and u_dist is not None:
                 unit_type = "district" if role == "super_admin" else "mandal"
