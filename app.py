@@ -56,18 +56,22 @@ inject_shared_css()
 
 
 @st.cache_resource
-def _run_startup_bootstrap(_db_url: str, _reset_locks_sig: str, _seed_sig: str) -> bool:
-    """Create tables, apply RESET_LOGIN_LOCKS if set, and idempotently seed role accounts once per startup."""
+def _run_startup_bootstrap(db_url: str, seed_sig: str, reset_locks_sig: str) -> bool:
+    """Create tables and idempotently reconcile seeded accounts once per DB and secrets hash."""
+    del db_url, seed_sig, reset_locks_sig
     _db.bootstrap_app()
     return True
 
 
 def _ensure_app_bootstrapped() -> None:
-    """Run one-time cached startup bootstrap safely inside Streamlit Cloud or local runs."""
-    raw_seed = get_secret_or_env("SEED_PASSWORD", "")
-    seed_sig = hashlib.sha256(raw_seed.encode("utf-8")).hexdigest() if raw_seed else "unset"
-    reset_sig = "1" if get_secret_or_env_bool("RESET_LOGIN_LOCKS", False) else "0"
-    _run_startup_bootstrap(_db.get_database_url(), reset_sig, seed_sig)
+    """Run startup bootstrap on app launch, bypassing cache when RESET_LOGIN_LOCKS=true."""
+    raw_seed = get_secret_or_env("SEED_PASSWORD", "").strip()
+    seed_sig = hashlib.sha256(raw_seed.encode("utf-8")).hexdigest() if raw_seed else "missing"
+    reset_locks_on = get_secret_or_env("RESET_LOGIN_LOCKS", "").strip().lower() == "true"
+    if reset_locks_on:
+        _db.bootstrap_app()
+    else:
+        _run_startup_bootstrap(_db.get_database_url(), seed_sig, "false")
 
 
 _ensure_app_bootstrapped()
@@ -194,10 +198,13 @@ def render_auth_page() -> None:
         ])
 
         with tab_login:
+            if not get_secret_or_env("SEED_PASSWORD", "").strip():
+                st.error("SEED_PASSWORD is not set in Secrets")
+
             pending_otp = st.session_state.get("pending_staff_otp")
             if pending_otp:
                 st.info(
-                    f"Two-step Email OTP required for {pending_otp['role'].replace('_', ' ').upper()} "
+                    f"Verification code required for {pending_otp['role'].replace('_', ' ').upper()} "
                     f"({pending_otp['email']})."
                 )
                 dev_hint = st.session_state.get("staff_dev_otp_hint")
@@ -215,22 +222,25 @@ def render_auth_page() -> None:
                     st.session_state.pop("staff_dev_otp_hint", None)
                     st.rerun()
                 if ok_otp:
-                    from core.auth import create_persistent_session, verify_email_otp
+                    if not otp_code.strip():
+                        st.error("Verification code required")
+                    else:
+                        from core.auth import create_persistent_session, verify_email_otp
 
-                    try:
-                        verify_email_otp(pending_otp["email"], "login_staff", otp_code.strip())
-                        authed_user = pending_otp["user"]
-                        authed_user["email_verified"] = True
-                        st.session_state.pop("pending_staff_otp", None)
-                        st.session_state.pop("staff_dev_otp_hint", None)
-                        st.session_state.user = authed_user
-                        st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-                        tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
-                        st.session_state["session_token"] = tok
-                        st.query_params["_sid"] = tok
-                        st.rerun()
-                    except ValueError as exc:
-                        st.error(str(exc))
+                        try:
+                            verify_email_otp(pending_otp["email"], "login_staff", otp_code.strip())
+                            authed_user = pending_otp["user"]
+                            authed_user["email_verified"] = True
+                            st.session_state.pop("pending_staff_otp", None)
+                            st.session_state.pop("staff_dev_otp_hint", None)
+                            st.session_state.user = authed_user
+                            st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                            tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
+                            st.session_state["session_token"] = tok
+                            st.query_params["_sid"] = tok
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
             else:
                 with st.form("login_form"):
                     username = st.text_input("Email or Username", key="login_username")
@@ -295,6 +305,22 @@ def render_auth_page() -> None:
                                 st.success("Password reset successfully. You can log in above.")
                             except ValueError as exc:
                                 st.error(str(exc))
+
+            # TEMPORARY DEBUG PANEL: remove before public launch.
+            if get_secret_or_env_bool("DEBUG_LOGIN", False):
+                diag = _db.get_bootstrap_diag_snapshot()
+                with st.expander("Login Diagnostics (Temporary Debug Panel)", expanded=True):
+                    st.markdown(
+                        f"- **bootstrap ran:** {'yes' if diag['bootstrap_ran'] else 'no'}\n"
+                        f"- **SEED_PASSWORD detected:** {'yes' if diag['seed_password_detected'] else 'no'}\n"
+                        f"- **RESET_LOGIN_LOCKS detected:** {'yes' if diag['reset_login_locks_detected'] else 'no'}\n"
+                        f"- **database type:** `{html.escape(str(diag['database_type']))}`\n"
+                        f"- **number of users:** `{diag['user_count']}`\n"
+                        f"- **number of active lock rows:** `{diag['active_lock_rows']}`\n"
+                        f"- **SMTP_MODE:** `{html.escape(str(diag['smtp_mode']))}`\n"
+                        f"- **commit id:** `{html.escape(str(diag['commit_id']))}`"
+                    )
+                    st.table(diag["seeded_accounts"])
 
         with tab_signup:
             if "signup_flash" in st.session_state:

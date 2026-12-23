@@ -331,34 +331,40 @@ class TestAuditFixes(unittest.TestCase):
         _, err_inact_okpw = auth_mod.authenticate_user("split.tester@example.com", "SplitPass@2026")
         self.assertEqual(err_inact_okpw, "Account deactivated")
 
-    def test_seed_users_random_password_and_idempotency(self):
+    def test_seed_users_requires_seed_password_and_is_idempotent(self):
         import scripts.seed_users as seed_mod
 
-        created = seed_mod.seed_users(password="")
+        # Missing SEED_PASSWORD must not silently generate a random password
+        self.assertEqual(seed_mod.seed_users(password=""), {})
+
+        initial_pw = sec_mod.generate_temp_password(14)
+        created = seed_mod.seed_users(password=initial_pw)
         self.assertEqual(
             set(created.keys()),
             {"superadmin@example.com", "admin@example.com", "officer@example.com", "citizen@example.com"},
         )
         for email, pw in created.items():
-            self.assertGreaterEqual(len(pw), 12)
             u, err = auth_mod.authenticate_user(email, pw)
             self.assertIsNotNone(u, f"Seeded login failed for {email}: {err}")
             self.assertIsNone(err)
             self.assertTrue(u["is_active"])
             self.assertTrue(u["email_verified"])
 
-        # Re-running script safely creates zero duplicates and keeps existing intact
-        again = seed_mod.seed_users(password="")
+        # Re-running without reset preserves existing passwords
+        rotated_pw = sec_mod.generate_temp_password(14)
+        again = seed_mod.seed_users(password=rotated_pw)
         self.assertEqual(again, {})
+        u_keep, _ = auth_mod.authenticate_user("admin@example.com", initial_pw)
+        self.assertIsNotNone(u_keep)
 
         # Reset mode updates existing seeded accounts with an explicit new password
-        updated = seed_mod.seed_users(password="ResetSeed@99", reset_existing=True)
+        updated = seed_mod.seed_users(password=rotated_pw, reset_existing=True)
         self.assertEqual(
             set(updated.keys()),
             {"superadmin@example.com", "admin@example.com", "officer@example.com", "citizen@example.com"},
         )
         for email in updated:
-            u2, err2 = auth_mod.authenticate_user(email, "ResetSeed@99")
+            u2, err2 = auth_mod.authenticate_user(email, rotated_pw)
             self.assertIsNotNone(u2, f"Reset login failed for {email}: {err2}")
             self.assertIsNone(err2)
 

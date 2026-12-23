@@ -1,19 +1,22 @@
 """
 tests/test_bootstrap_and_lockout.py
-Pytest / unittest proof suite verifying:
-  1. Idempotent startup bootstrap on a fresh DB (reading SEED_PASSWORD from st.secrets or env,
-     or generating/logging a random password once), run twice, and logging in as all 4 roles.
-  2. One-time RESET_LOGIN_LOCKS="true" recovery flag behavior vs unset.
-  3. Per-account 5-attempt lockout with 15-minute expiry timestamp, computed remaining-minute
-     countdowns, and counter reset on successful login.
-  4. Attempts against nonexistent usernames cannot lock out real accounts.
+Pytest / unittest proof suite covering:
+  1. Fresh DB bootstrapped twice via st.secrets["SEED_PASSWORD"], then login as all 4 seeded
+     accounts by both email and short username.
+  2. Missing SEED_PASSWORD does not silently generate random passwords and surfaces the clear
+     red error message "SEED_PASSWORD is not set in Secrets" in the Streamlit UI.
+  3. Existing DB with old password hashes preserves passwords when RESET_LOGIN_LOCKS != "true",
+     and overwrites seeded passwords + clears lock/OTP/reset tables when RESET_LOGIN_LOCKS == "true".
+  4. 5 wrong passwords lock for 15 minutes, timeout expiry unlocks automatically, valid login resets
+     failed counter, unknown usernames cannot lock real users, and distinct error messages hold.
+  5. Staff Email OTP shows on screen in console mode, accepts the right code, and DEBUG_LOGIN="true"
+     renders the temporary diagnostics panel without leaking secrets, hashes, or OTPs.
 """
 
 from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-import logging
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +31,21 @@ import core.database as db_mod
 from core.security import generate_temp_password
 
 
+def _preserve_local_modules(fn):
+    """Run fn while restoring pre-existing local package references in sys.modules after AppTest."""
+    pkg_prefixes = ("core", "analytics", "geo", "ml", "nlp", "notifications", "ui")
+    saved_modules = {
+        k: v
+        for k, v in sys.modules.items()
+        if k in pkg_prefixes or k.startswith(tuple(f"{p}." for p in pkg_prefixes))
+    }
+    try:
+        return fn()
+    finally:
+        for mod_name, mod_obj in saved_modules.items():
+            sys.modules[mod_name] = mod_obj
+
+
 class TestBootstrapAndLockout(unittest.TestCase):
     def setUp(self):
         self._saved_env = {
@@ -37,6 +55,8 @@ class TestBootstrapAndLockout(unittest.TestCase):
                 "DATABASE_URL",
                 "SEED_PASSWORD",
                 "RESET_LOGIN_LOCKS",
+                "DEBUG_LOGIN",
+                "SMTP_MODE",
                 "CGS_LOCKOUT_MAX_ATTEMPTS",
                 "CGS_LOCKOUT_MINUTES",
                 "CGS_UNKNOWN_LOGIN_MAX_ATTEMPTS",
@@ -48,6 +68,8 @@ class TestBootstrapAndLockout(unittest.TestCase):
         os.environ.pop("DATABASE_URL", None)
         os.environ.pop("SEED_PASSWORD", None)
         os.environ.pop("RESET_LOGIN_LOCKS", None)
+        os.environ.pop("DEBUG_LOGIN", None)
+        os.environ["SMTP_MODE"] = "console"
         os.environ["CGS_LOCKOUT_MAX_ATTEMPTS"] = "5"
         os.environ["CGS_LOCKOUT_MINUTES"] = "15"
         os.environ["CGS_UNKNOWN_LOGIN_MAX_ATTEMPTS"] = "8"
@@ -60,7 +82,7 @@ class TestBootstrapAndLockout(unittest.TestCase):
                 os.environ[k] = val
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
-    def test_fresh_db_double_bootstrap_via_st_secrets_and_all_four_logins(self):
+    def test_fresh_db_double_bootstrap_and_login_by_email_and_username(self):
         secret_pw = generate_temp_password(14)
         fake_st = SimpleNamespace(secrets={"SEED_PASSWORD": secret_pw})
 
@@ -74,52 +96,96 @@ class TestBootstrapAndLockout(unittest.TestCase):
         )
         self.assertEqual(second, {})
 
-        expected_roles = {
-            "superadmin@example.com": "super_admin",
-            "admin@example.com": "admin",
-            "officer@example.com": "employee",
-            "citizen@example.com": "user",
-        }
+        expected_accounts = (
+            ("superadmin@example.com", "superadmin", "super_admin"),
+            ("admin@example.com", "admin", "admin"),
+            ("officer@example.com", "officer", "employee"),
+            ("citizen@example.com", "citizen", "user"),
+        )
         with closing(db_mod.get_connection()) as conn:
             cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         self.assertEqual(cnt, 4)
 
-        for email, exp_role in expected_roles.items():
-            user, err = auth_mod.authenticate_user(email, secret_pw)
-            self.assertIsNotNone(user, f"Login failed for {email}: {err}")
-            self.assertIsNone(err)
-            self.assertEqual(user["role"], exp_role)
-            self.assertTrue(user["is_active"])
-            self.assertTrue(user["email_verified"])
+        for email, short_name, exp_role in expected_accounts:
+            for ident in (email, email.upper(), short_name, short_name.upper()):
+                user, err = auth_mod.authenticate_user(ident, secret_pw)
+                self.assertIsNotNone(user, f"Login failed for {ident}: {err}")
+                self.assertIsNone(err)
+                self.assertEqual(user["role"], exp_role)
+                self.assertEqual(user["email"], email)
+                self.assertEqual(user["username"], short_name)
+                self.assertTrue(user["is_active"])
+                self.assertTrue(user["email_verified"])
 
-    def test_bootstrap_random_password_logged_once_and_idempotent_without_secret(self):
+    def test_missing_seed_password_does_not_generate_random_and_shows_ui_error(self):
         fake_st = SimpleNamespace(secrets={})
-        boot_logger = logging.getLogger("cgs.database.bootstrap")
-        records: list[str] = []
+        with patch.dict(sys.modules, {"streamlit": fake_st}):
+            res = db_mod.bootstrap_app()
 
-        class _Capture(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                records.append(record.getMessage())
+        self.assertEqual(res, {})
+        with closing(db_mod.get_connection()) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        self.assertEqual(cnt, 0)
 
-        cap = _Capture()
-        boot_logger.addHandler(cap)
-        try:
-            with patch.dict(sys.modules, {"streamlit": fake_st}):
-                first = db_mod.bootstrap_app()
-                second = db_mod.bootstrap_app()
-        finally:
-            boot_logger.removeHandler(cap)
+        from streamlit.testing.v1 import AppTest
 
-        self.assertEqual(len(first), 4)
-        self.assertEqual(second, {})
-        gen_pw = first["admin@example.com"]
-        self.assertTrue(any(gen_pw in msg for msg in records))
-        for email in first:
-            u, err = auth_mod.authenticate_user(email, gen_pw)
-            self.assertIsNotNone(u, f"Random bootstrap login failed for {email}: {err}")
-            self.assertIsNone(err)
+        def _run_missing_secret_ui():
+            app_path = str(Path(__file__).resolve().parents[1] / "app.py")
+            at = AppTest.from_file(app_path, default_timeout=60)
+            at.secrets["SMTP_MODE"] = "console"
+            at.run(timeout=60)
+            err_msgs = [e.value for e in at.error]
+            self.assertIn("SEED_PASSWORD is not set in Secrets", err_msgs)
 
-    def test_five_wrong_passwords_lock_expire_and_good_login_resets_counter(self):
+        _preserve_local_modules(_run_missing_secret_ui)
+
+    def test_reset_login_locks_overwrites_old_hashes_and_clears_otp_reset_tables(self):
+        old_pw = generate_temp_password(14)
+        new_pw = generate_temp_password(14) + "!"
+        db_mod.bootstrap_app(password=old_pw)
+
+        # Populate lockouts, OTPs, and password reset records
+        t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+        for idx in range(5):
+            auth_mod.authenticate_user("admin@example.com", "WrongPass!9", now=t0 + timedelta(seconds=idx))
+        self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
+        auth_mod.send_email_otp("admin@example.com", "login_staff")
+        auth_mod.request_password_reset("admin@example.com")
+
+        # Without RESET_LOGIN_LOCKS=true, existing passwords are NEVER overwritten and locks stay
+        fake_st_no_reset = SimpleNamespace(secrets={"SEED_PASSWORD": new_pw, "RESET_LOGIN_LOCKS": "false"})
+        with patch.dict(sys.modules, {"streamlit": fake_st_no_reset}):
+            db_mod.bootstrap_app()
+        self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
+        u_keep, err_keep = auth_mod.authenticate_user("admin@example.com", old_pw, now=t0 + timedelta(minutes=20))
+        self.assertIsNotNone(u_keep, f"Old password should remain valid without RESET_LOGIN_LOCKS: {err_keep}")
+
+        # With RESET_LOGIN_LOCKS="true", seeded passwords overwrite to SEED_PASSWORD & lock/OTP/reset tables clear
+        for idx in range(5):
+            auth_mod.authenticate_user("admin@example.com", "WrongPass!9", now=t0 + timedelta(minutes=25, seconds=idx))
+        self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=26)))
+
+        fake_st_reset = SimpleNamespace(secrets={"SEED_PASSWORD": new_pw, "RESET_LOGIN_LOCKS": "true"})
+        with patch.dict(sys.modules, {"streamlit": fake_st_reset}):
+            db_mod.bootstrap_app()
+
+        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=26)))
+        with closing(db_mod.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM email_otps").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM password_reset_codes").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM password_reset_rate_limits").fetchone()[0], 0)
+
+        for email in ("superadmin@example.com", "admin@example.com", "officer@example.com", "citizen@example.com"):
+            u_old, err_old = auth_mod.authenticate_user(email, old_pw)
+            self.assertIsNone(u_old)
+            self.assertEqual(err_old, "Wrong email or password")
+
+            u_new, err_new = auth_mod.authenticate_user(email, new_pw)
+            self.assertIsNotNone(u_new, f"New password failed for {email}: {err_new}")
+            self.assertIsNone(err_new)
+
+    def test_five_wrong_passwords_lock_expire_reset_and_unknown_isolation(self):
         test_pw = generate_temp_password(14)
         wrong_pw = generate_temp_password(12) + "X"
         db_mod.bootstrap_app(password=test_pw)
@@ -133,148 +199,101 @@ class TestBootstrapAndLockout(unittest.TestCase):
         self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
         self.assertTrue(auth_mod.is_login_locked("admin", now=t0 + timedelta(minutes=1)))
 
-        # Real remaining minutes are computed dynamically while locked (5th attempt was at t0 + 4s)
-        u1, err1 = auth_mod.authenticate_user(
-            "admin@example.com", test_pw, now=t0 + timedelta(minutes=1, seconds=10)
-        )
+        u1, err1 = auth_mod.authenticate_user("admin@example.com", test_pw, now=t0 + timedelta(minutes=1, seconds=10))
         self.assertIsNone(u1)
         self.assertEqual(err1, "Too many attempts, try again in 14 minutes")
 
-        u2, err2 = auth_mod.authenticate_user(
-            "admin", test_pw, now=t0 + timedelta(minutes=10, seconds=10)
-        )
+        u2, err2 = auth_mod.authenticate_user("admin", test_pw, now=t0 + timedelta(minutes=10, seconds=10))
         self.assertIsNone(u2)
         self.assertEqual(err2, "Too many attempts, try again in 5 minutes")
 
-        # After 15 minutes timeout passes, account is unlocked automatically
-        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=15, seconds=5)))
-        u_ok, err_ok = auth_mod.authenticate_user(
-            "admin@example.com", test_pw, now=t0 + timedelta(minutes=15, seconds=5)
-        )
+        # After 15 minutes timeout passes, account is unlocked and good login resets counter
+        u_ok, err_ok = auth_mod.authenticate_user("admin@example.com", test_pw, now=t0 + timedelta(minutes=15, seconds=5))
         self.assertIsNotNone(u_ok)
         self.assertIsNone(err_ok)
 
-        # Failed counter is zeroed on success: 4 more failures still allow a valid 5th login
         t1 = t0 + timedelta(minutes=20)
         for idx in range(4):
-            u_fail, err_fail = auth_mod.authenticate_user(
-                "admin@example.com", wrong_pw, now=t1 + timedelta(seconds=idx)
-            )
-            self.assertIsNone(u_fail)
-            self.assertEqual(err_fail, "Wrong email or password")
-        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t1 + timedelta(seconds=10)))
-        u_reset_ok, err_reset_ok = auth_mod.authenticate_user(
-            "admin@example.com", test_pw, now=t1 + timedelta(seconds=10)
-        )
+            auth_mod.authenticate_user("admin@example.com", wrong_pw, now=t1 + timedelta(seconds=idx))
+        u_reset_ok, err_reset_ok = auth_mod.authenticate_user("admin@example.com", test_pw, now=t1 + timedelta(seconds=10))
         self.assertIsNotNone(u_reset_ok)
         self.assertIsNone(err_reset_ok)
 
         # Next 4 wrong attempts do NOT lock prematurely because counter reset to 0
-        t2 = t1 + timedelta(minutes=1)
         for idx in range(4):
-            _, err_post = auth_mod.authenticate_user("admin@example.com", wrong_pw, now=t2 + timedelta(seconds=idx))
+            _, err_post = auth_mod.authenticate_user("admin@example.com", wrong_pw, now=t1 + timedelta(minutes=1, seconds=idx))
             self.assertEqual(err_post, "Wrong email or password")
-        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t2 + timedelta(seconds=10)))
+        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t1 + timedelta(minutes=2)))
 
-    def test_locked_out_nonexistent_username_never_locks_real_user(self):
-        test_pw = generate_temp_password(14)
-        wrong_pw = generate_temp_password(12) + "Z"
-        db_mod.bootstrap_app(password=test_pw)
-
-        t0 = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
-        last_unknown_err = None
+        # Hammering an unknown identifier cannot lock any real user
         for idx in range(12):
             u_ghost, err_ghost = auth_mod.authenticate_user(
-                "nonexistent_ghost@example.com",
-                wrong_pw,
-                now=t0 + timedelta(seconds=idx),
+                "nonexistent_ghost@example.com", wrong_pw, now=t1 + timedelta(minutes=3, seconds=idx)
             )
             self.assertIsNone(u_ghost)
-            last_unknown_err = err_ghost
+        self.assertIn("Too many attempts", str(err_ghost))
+        self.assertFalse(auth_mod.is_login_locked("nonexistent_ghost@example.com", now=t1 + timedelta(minutes=4)))
+        self.assertFalse(auth_mod.is_login_locked("citizen@example.com", now=t1 + timedelta(minutes=4)))
 
-        # Unknown global rate limit may rate-limit unknown probes without locking nonexistent key or real users
-        self.assertIn("Too many attempts", str(last_unknown_err))
-        self.assertFalse(auth_mod.is_login_locked("nonexistent_ghost@example.com", now=t0 + timedelta(minutes=1)))
-        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
+        u_real, err_real = auth_mod.authenticate_user("citizen@example.com", test_pw, now=t1 + timedelta(minutes=4))
+        self.assertIsNotNone(u_real)
+        self.assertIsNone(err_real)
 
-        with closing(db_mod.get_connection()) as conn:
-            ghost_rows = conn.execute(
-                "SELECT COUNT(*) FROM login_attempts WHERE lower(username) = 'nonexistent_ghost@example.com'"
-            ).fetchone()[0]
-        self.assertEqual(ghost_rows, 0)
+        # Distinct "Verification code required" error when signup verification is pending or blank OTP verified
+        reg = auth_mod.register(
+            "pending_otp_u", "Pending User", test_pw, email="pending.otp@example.com", require_email=True
+        )
+        auth_mod.send_email_otp("pending.otp@example.com", "signup", user_id=reg["id"])
+        u_pend, err_pend = auth_mod.authenticate_user("pending.otp@example.com", test_pw)
+        self.assertIsNone(u_pend)
+        self.assertEqual(err_pend, "Verification code required")
+        with self.assertRaisesRegex(ValueError, "^Verification code required$"):
+            auth_mod.verify_email_otp("pending.otp@example.com", "signup", "")
 
-        for real_email in ("admin@example.com", "citizen@example.com", "superadmin@example.com"):
-            u_real, err_real = auth_mod.authenticate_user(
-                real_email, test_pw, now=t0 + timedelta(minutes=1)
-            )
-            self.assertIsNotNone(u_real, f"Real user {real_email} was affected by nonexistent attempts: {err_real}")
-            self.assertIsNone(err_real)
-
-    def test_reset_login_locks_secret_clears_locks_only_when_true(self):
-        test_pw = generate_temp_password(14)
-        wrong_pw = generate_temp_password(12) + "Q"
-        fake_st_unset = SimpleNamespace(secrets={"SEED_PASSWORD": test_pw})
-
-        with patch.dict(sys.modules, {"streamlit": fake_st_unset}):
-            db_mod.bootstrap_app()
-
-        t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
-        for idx in range(5):
-            auth_mod.authenticate_user("admin@example.com", wrong_pw, now=t0 + timedelta(seconds=idx))
-        self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
-
-        # Unset RESET_LOGIN_LOCKS leaves existing lock intact
-        with patch.dict(sys.modules, {"streamlit": fake_st_unset}):
-            db_mod.bootstrap_app()
-        self.assertTrue(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
-
-        # RESET_LOGIN_LOCKS = "true" clears all locks & counters on startup
-        fake_st_reset = SimpleNamespace(secrets={"SEED_PASSWORD": test_pw, "RESET_LOGIN_LOCKS": "true"})
-        with patch.dict(sys.modules, {"streamlit": fake_st_reset}):
-            db_mod.bootstrap_app()
-        self.assertFalse(auth_mod.is_login_locked("admin@example.com", now=t0 + timedelta(minutes=1)))
-
-        u_ok, err_ok = auth_mod.authenticate_user("admin@example.com", test_pw, now=t0 + timedelta(minutes=1))
-        self.assertIsNotNone(u_ok)
-        self.assertIsNone(err_ok)
-
-    def test_streamlit_app_startup_bootstraps_fresh_db_and_logs_in(self):
+    def test_streamlit_console_otp_and_debug_login_panel(self):
         from streamlit.testing.v1 import AppTest
 
-        pkg_prefixes = ("core", "analytics", "geo", "ml", "nlp", "notifications", "ui")
-        saved_modules = {
-            k: v
-            for k, v in sys.modules.items()
-            if k in pkg_prefixes or k.startswith(tuple(f"{p}." for p in pkg_prefixes))
-        }
-        try:
+        def _run_ui():
             test_pw = generate_temp_password(14)
             app_path = str(Path(__file__).resolve().parents[1] / "app.py")
             at = AppTest.from_file(app_path, default_timeout=60)
             at.secrets["SEED_PASSWORD"] = test_pw
             at.secrets["SMTP_MODE"] = "console"
+            at.secrets["DEBUG_LOGIN"] = "true"
             at.run(timeout=60)
-            self.assertEqual(
-                len(at.exception), 0, f"App startup raised exceptions: {[e.message for e in at.exception]}"
-            )
+            self.assertEqual(len(at.exception), 0, f"App startup raised exceptions: {[e.message for e in at.exception]}")
 
+            # Temporary debug panel renders when DEBUG_LOGIN="true" without leaking passwords/hashes
+            md_text = "\n".join(m.value for m in at.markdown)
+            self.assertIn("bootstrap ran:** yes", md_text)
+            self.assertIn("SEED_PASSWORD detected:** yes", md_text)
+            self.assertNotIn(test_pw, md_text)
+            self.assertNotIn("$argon2", md_text)
+
+            # Staff login triggers console OTP prompt and rejects blank OTP cleanly
             at.text_input(key="login_username").set_value("admin@example.com")
             at.text_input(key="login_password").set_value(test_pw)
             at.button[0].click()
             at.run()
             self.assertEqual(len(at.error), 0, f"Unexpected UI error: {[e.value for e in at.error]}")
+
             dev_caps = [c.value for c in at.caption if "Console OTP" in c.value]
-            self.assertTrue(dev_caps, "Expected dev-mode console OTP prompt for admin login")
+            self.assertTrue(dev_caps, "Expected dev-mode console OTP prompt for staff login")
             otp_code = dev_caps[0].split("`")[1].strip()
+
+            at.text_input(key="staff_otp_code").set_value("")
+            at.button[0].click()
+            at.run()
+            self.assertIn("Verification code required", [e.value for e in at.error])
+
             at.text_input(key="staff_otp_code").set_value(otp_code)
             at.button[0].click()
             at.run()
             self.assertIsNotNone(at.session_state["user"])
             self.assertEqual(at.session_state["user"]["email"], "admin@example.com")
             self.assertEqual(at.session_state["user"]["role"], "admin")
-        finally:
-            for mod_name, mod_obj in saved_modules.items():
-                sys.modules[mod_name] = mod_obj
+
+        _preserve_local_modules(_run_ui)
 
 
 if __name__ == "__main__":

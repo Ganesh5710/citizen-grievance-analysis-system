@@ -3,6 +3,7 @@
 from .bootstrap import (
     BOOTSTRAP_USER_SPECS,
     bootstrap_app,
+    get_bootstrap_diag_snapshot,
     has_pending_seed_password_reset,
     init_db,
     reset_all_login_locks,
@@ -64,6 +65,7 @@ __all__ = [
     "_HYDERABAD_WARDS",
     "_SCHEMA_SQL",
     "bootstrap_app",
+    "get_bootstrap_diag_snapshot",
     "get_connection",
     "get_database_backend",
     "get_database_url",

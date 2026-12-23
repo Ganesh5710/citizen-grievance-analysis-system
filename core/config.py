@@ -13,16 +13,17 @@ load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 def _read_st_secret(key: str) -> str | None:
-    """Read key from st.secrets when Streamlit is active; return None safely otherwise."""
+    """Read key safely using st.secrets.get(key) when Streamlit is active; return None on missing keys/files."""
     st_mod = sys.modules.get("streamlit")
     if st_mod is None:
         return None
     try:
         secrets_obj = getattr(st_mod, "secrets", None)
-        if secrets_obj is not None and key in secrets_obj:
-            secret_val = secrets_obj[key]
-            if secret_val is not None and str(secret_val) != "":
-                return str(secret_val)
+        if secrets_obj is None:
+            return None
+        secret_val = secrets_obj.get(key)
+        if secret_val is not None and str(secret_val) != "":
+            return str(secret_val)
     except Exception:
         return None
     return None

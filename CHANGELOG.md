@@ -2,7 +2,19 @@
 
 All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
 
-## Unreleased — Streamlit Cloud Bootstrap & Per-Account Lockout Fix
+## Unreleased — Streamlit Cloud Login Diagnostics, Strict Secrets Bootstrap & OTP/Reset Clearing
+- **Safe `st.secrets` Lookup & Strict `SEED_PASSWORD` (`core/config.py`, `core/database/bootstrap.py`, `app.py`, `scripts/seed_users.py`):**
+  - Updated `_read_st_secret()` to read via `st.secrets.get(key)` inside `try/except` so missing keys or `secrets.toml` files never crash.
+  - Updated `bootstrap_app()` to reconcile `email` (lowercase), `username`, `role`, `is_active=1`, and `email_verified=1` for all 4 seeded accounts (`superadmin@example.com`, `admin@example.com`, `officer@example.com`, `citizen@example.com`) on every start, create missing accounts only when `SEED_PASSWORD` is configured (no silent random password generation), and display `"SEED_PASSWORD is not set in Secrets"` in red in the UI when unset.
+  - Restricted password overwrites of existing seeded accounts strictly to `RESET_LOGIN_LOCKS == "true"` (or explicit CLI `--reset-passwords`), clearing `login_attempts`, `email_otps`, `password_reset_codes`, `password_reset_rate_limits`, and `users` lock fields while logging a single non-secret line.
+  - Updated `app.py` startup bootstrap to include secret/flag hashes in `@st.cache_resource` and execute `bootstrap_app()` directly when `RESET_LOGIN_LOCKS == "true"` so cache never hides recovery resets.
+- **Distinct Auth Error Messages & Temporary Diagnostics (`core/auth/sessions.py`, `app.py`):**
+  - Added distinct `"Verification code required"` error handling for pending email verification and empty OTP submissions alongside `"Wrong email or password"`, `"Account deactivated"`, and `"Too many attempts, try again in N minutes"`.
+  - Added a temporary diagnostics panel below the login form gated behind `DEBUG_LOGIN == "true"` (`# TEMPORARY DEBUG PANEL: remove before public launch.`).
+- **Tests (`tests/test_bootstrap_and_lockout.py`, `tests/test_audit_fixes.py`):**
+  - Expanded proof tests for email + short username logins across all 4 roles, missing-secret UI warning, `RESET_LOGIN_LOCKS` password overwrite & table wipe, lockout expiry/reset, unknown-username isolation, console staff OTP display/acceptance, and `DEBUG_LOGIN` panel rendering.
+
+## Previous Release Notes — Streamlit Cloud Bootstrap & Per-Account Lockout Fix
 - **Startup Self-Bootstrap (`app.py`, `core/database/bootstrap.py`, `core/config.py`, `scripts/seed_users.py`):**
   - Added `@st.cache_resource` cached startup bootstrap (`_run_startup_bootstrap()` -> `bootstrap_app()`) in `app.py` so Streamlit Cloud automatically creates schema tables, loads default location data, and creates/updates the 4 active, email-verified accounts (`superadmin@example.com`, `admin@example.com`, `officer@example.com`, `citizen@example.com`) using the same Argon2id `hash_password()` used at login.
   - Added `get_secret_or_env()` and `get_secret_or_env_bool()` in `core/config.py` so `SEED_PASSWORD` and `RESET_LOGIN_LOCKS` read `st.secrets` first and fall back to environment variables; when `SEED_PASSWORD` is unset on an empty DB, generates one random password and prints it once to app logs (never in UI).

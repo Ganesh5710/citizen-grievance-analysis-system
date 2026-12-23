@@ -3,10 +3,10 @@
 from contextlib import closing
 import sqlite3
 
-from core.config import get_env_str, get_secret_or_env, get_secret_or_env_bool
+from core.config import get_env_str, get_secret_or_env
 from core.logging_setup import get_logger
-from core.security import generate_temp_password, hash_password, verify_password
-from core.utils import utc_now_str
+from core.security import generate_temp_password, hash_password
+from core.utils import format_utc, utc_now, utc_now_str
 from .connection import get_connection, get_database_backend, get_db_path
 from .migrations import (
     _backfill_structured_locations_in_conn,
@@ -314,8 +314,11 @@ BOOTSTRAP_USER_SPECS: tuple[dict[str, str | None], ...] = (
 )
 
 
+_BOOTSTRAP_RAN: bool = False
+
+
 def reset_all_login_locks() -> int:
-    """Clear all login_attempts rows and reset failed_login_attempts/locked_until on users."""
+    """Clear login_attempts, OTP/password-reset tables, and user lockout counters."""
     with closing(get_connection()) as conn, conn:
         attempts_row = conn.execute("SELECT COUNT(*) FROM login_attempts").fetchone()
         users_row = conn.execute(
@@ -323,11 +326,89 @@ def reset_all_login_locks() -> int:
         ).fetchone()
         cleared = int(attempts_row[0]) + int(users_row[0])
         conn.execute("DELETE FROM login_attempts")
+        conn.execute("DELETE FROM email_otps")
+        conn.execute("DELETE FROM password_reset_codes")
+        conn.execute("DELETE FROM password_reset_rate_limits")
         conn.execute(
             "UPDATE users SET failed_login_attempts = 0, locked_until = NULL "
             "WHERE failed_login_attempts != 0 OR locked_until IS NOT NULL"
         )
     return cleared
+
+
+def _resolve_git_commit_id() -> str:
+    """Return short HEAD commit hash safely without crashing when .git metadata is unavailable."""
+    from pathlib import Path
+
+    git_dir = Path(__file__).resolve().parent.parent.parent / ".git"
+    head_file = git_dir / "HEAD"
+    try:
+        head_txt = head_file.read_text(encoding="utf-8").strip()
+        if head_txt.startswith("ref:"):
+            ref_path = git_dir / head_txt.split(" ", 1)[1].strip()
+            if ref_path.exists():
+                return ref_path.read_text(encoding="utf-8").strip()[:7]
+            packed = git_dir / "packed-refs"
+            ref_name = head_txt.split(" ", 1)[1].strip()
+            if packed.exists():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(f" {ref_name}") and not line.startswith("#"):
+                        return line.split(" ", 1)[0][:7]
+        elif head_txt:
+            return head_txt[:7]
+    except Exception:
+        pass
+    return "unknown"
+
+
+def get_bootstrap_diag_snapshot() -> dict:
+    """Return non-sensitive login/bootstrap diagnostics for DEBUG_LOGIN troubleshooting."""
+    seed_set = bool(get_secret_or_env("SEED_PASSWORD", "").strip())
+    reset_flag = get_secret_or_env("RESET_LOGIN_LOCKS", "").strip().lower() == "true"
+    smtp_mode = get_secret_or_env("SMTP_MODE", "console").strip().lower() or "console"
+    now_str = format_utc(utc_now())
+
+    total_users = 0
+    active_lock_rows = 0
+    seeded_rows: list[dict[str, object]] = []
+    with closing(get_connection()) as conn:
+        total_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        active_lock_rows = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM login_attempts WHERE locked_until IS NOT NULL AND locked_until > ?",
+                (now_str,),
+            ).fetchone()[0]
+        )
+        for spec in BOOTSTRAP_USER_SPECS:
+            email = str(spec["email"]).lower()
+            uname = str(spec["username"]).lower()
+            row = conn.execute(
+                "SELECT email, username, role, is_active FROM users "
+                "WHERE lower(email) = ? OR lower(username) = ? LIMIT 1",
+                (email, uname),
+            ).fetchone()
+            if row is not None:
+                seeded_rows.append(
+                    {
+                        "email": row["email"] or email,
+                        "role": row["role"],
+                        "is_active": int(row["is_active"]),
+                    }
+                )
+            else:
+                seeded_rows.append({"email": email, "role": "missing", "is_active": 0})
+
+    return {
+        "bootstrap_ran": _BOOTSTRAP_RAN,
+        "seed_password_detected": seed_set,
+        "reset_login_locks_detected": reset_flag,
+        "database_type": get_database_backend(),
+        "user_count": total_users,
+        "seeded_accounts": seeded_rows,
+        "active_lock_rows": active_lock_rows,
+        "smtp_mode": smtp_mode,
+        "commit_id": _resolve_git_commit_id(),
+    }
 
 
 def _bootstrap_locations_safe() -> None:
@@ -360,21 +441,27 @@ def bootstrap_app(
     Idempotent application startup bootstrap:
       1. Ensure schema tables & migrations exist (init_db).
       2. Ensure default locations exist for staff jurisdictions.
-      3. Honor RESET_LOGIN_LOCKS=true (from st.secrets or env) as a one-time lock recovery flag.
-      4. Create or update the 4 role accounts (super_admin, admin, employee, user), active &
-         email-verified, hashed with the same Argon2id hash_password() used at login.
-         Reads SEED_PASSWORD from st.secrets first, then environment variables; if unset and
-         any account must be created, generates one strong random password and logs it once.
-    Returns {email: password} for newly created or explicitly reset accounts.
+      3. Reconcile the 4 seeded accounts (email lowercase, username, role, is_active=1, email_verified=1).
+      4. Create missing seeded accounts when SEED_PASSWORD is present (never silently generating
+         a random password when SEED_PASSWORD is missing).
+      5. When RESET_LOGIN_LOCKS == "true" (or reset_existing=True), overwrite seeded passwords from
+         SEED_PASSWORD, clear login_attempts and OTP/reset tables, and log one line without secrets.
+         Otherwise never overwrite existing passwords.
+    Returns {email: password} for newly created or explicitly overwritten accounts.
     """
+    global _BOOTSTRAP_RAN
     init_db()
     _bootstrap_locations_safe()
 
-    locks_flag = reset_locks if reset_locks is not None else get_secret_or_env_bool("RESET_LOGIN_LOCKS", False)
+    locks_flag = (
+        reset_locks
+        if reset_locks is not None
+        else (get_secret_or_env("RESET_LOGIN_LOCKS", "").strip().lower() == "true")
+    )
     if locks_flag:
         cleared = reset_all_login_locks()
         _logger.warning(
-            "RESET_LOGIN_LOCKS=true applied at startup: cleared %d lock/attempt record(s).",
+            "RESET_LOGIN_LOCKS=true applied at startup: cleared locks and OTP/reset tables (%d lock record(s)).",
             cleared,
         )
 
@@ -382,35 +469,13 @@ def bootstrap_app(
     if raw_pw and len(raw_pw) < 8:
         raise ValueError("SEED_PASSWORD must be at least 8 characters long.")
 
-    generated_random = False
     now_str = utc_now_str()
     seeded_creds: dict[str, str] = {}
+    overwrite_passwords = bool(locks_flag or reset_existing)
 
     from core.locations import ensure_jurisdiction_unit_in_conn
 
     with closing(get_connection()) as conn, conn:
-        existing_rows: dict[str, sqlite3.Row] = {}
-        needs_initial_pw = False
-        for spec in BOOTSTRAP_USER_SPECS:
-            uname = str(spec["username"])
-            email = str(spec["email"]).lower()
-            row = conn.execute(
-                "SELECT id, username, email, password_hash, salt FROM users "
-                "WHERE lower(email) = lower(?) OR lower(username) = lower(?)",
-                (email, uname),
-            ).fetchone()
-            if row is not None:
-                existing_rows[email] = row
-                if not (row["password_hash"] or ""):
-                    needs_initial_pw = True
-            else:
-                needs_initial_pw = True
-
-        resolved_password = raw_pw
-        if not resolved_password and (needs_initial_pw or reset_existing):
-            resolved_password = generate_temp_password(14)
-            generated_random = True
-
         dept_rows = conn.execute("SELECT id, name FROM departments WHERE is_active = 1").fetchall()
         dept_map = {r["name"]: int(r["id"]) for r in dept_rows}
         default_dept_id = next(iter(dept_map.values()), None)
@@ -429,7 +494,7 @@ def bootstrap_app(
         mnd_id = int(mnd_row["id"]) if mnd_row else None
 
         for spec in BOOTSTRAP_USER_SPECS:
-            uname = str(spec["username"])
+            uname = str(spec["username"]).lower()
             full_name = str(spec["full_name"])
             email = str(spec["email"]).lower()
             role = str(spec["role"])
@@ -439,28 +504,36 @@ def bootstrap_app(
             u_dist = dist_id if role in ("super_admin", "admin", "employee") else None
             u_mnd = mnd_id if role in ("admin", "employee") else None
 
-            existing = existing_rows.get(email)
+            existing = conn.execute(
+                "SELECT id, username, email, password_hash, salt FROM users "
+                "WHERE lower(email) = lower(?) OR lower(username) = lower(?)",
+                (email, uname),
+            ).fetchone()
+
             if existing is not None:
                 uid = int(existing["id"])
-                set_email = str(existing["email"] or "")
-                if not set_email.strip():
-                    dup_mail = conn.execute(
-                        "SELECT 1 FROM users WHERE lower(email) = lower(?) AND id != ?",
-                        (email, uid),
-                    ).fetchone()
-                    set_email = email if dup_mail is None else ""
-                pw_mismatch = bool(
-                    resolved_password
-                    and not verify_password(resolved_password, existing["password_hash"] or "", existing["salt"] or "")
-                )
-                if reset_existing or not (existing["password_hash"] or "") or (not generated_random and pw_mismatch):
-                    pw_hash, pw_salt = hash_password(resolved_password)
+                dup_uname = conn.execute(
+                    "SELECT 1 FROM users WHERE lower(username) = lower(?) AND id != ?",
+                    (uname, uid),
+                ).fetchone()
+                target_uname = uname if dup_uname is None else str(existing["username"])
+
+                dup_mail = conn.execute(
+                    "SELECT 1 FROM users WHERE lower(email) = lower(?) AND id != ?",
+                    (email, uid),
+                ).fetchone()
+                target_email = email if dup_mail is None else str(existing["email"] or "").lower()
+
+                if overwrite_passwords and raw_pw:
+                    pw_hash, pw_salt = hash_password(raw_pw)
                     conn.execute(
                         """
                         UPDATE users
-                        SET password_hash = ?,
-                            salt = ?,
+                        SET username = ?,
                             email = ?,
+                            role = ?,
+                            password_hash = ?,
+                            salt = ?,
                             is_active = 1,
                             email_verified = 1,
                             must_change_password = 0,
@@ -471,20 +544,21 @@ def bootstrap_app(
                             mandal_id = COALESCE(mandal_id, ?)
                         WHERE id = ?
                         """,
-                        (pw_hash, pw_salt, set_email, dept_id, u_dist, u_mnd, uid),
+                        (target_uname, target_email, role, pw_hash, pw_salt, dept_id, u_dist, u_mnd, uid),
                     )
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                     conn.execute(
                         "DELETE FROM login_attempts WHERE lower(username) IN (?, ?)",
                         (email, str(existing["username"]).lower()),
                     )
-                    if reset_existing:
-                        seeded_creds[email] = resolved_password
+                    seeded_creds[email] = raw_pw
                 else:
                     conn.execute(
                         """
                         UPDATE users
-                        SET email = ?,
+                        SET username = ?,
+                            email = ?,
+                            role = ?,
                             is_active = 1,
                             email_verified = 1,
                             must_change_password = 0,
@@ -493,10 +567,12 @@ def bootstrap_app(
                             mandal_id = COALESCE(mandal_id, ?)
                         WHERE id = ?
                         """,
-                        (set_email, dept_id, u_dist, u_mnd, uid),
+                        (target_uname, target_email, role, dept_id, u_dist, u_mnd, uid),
                     )
             else:
-                pw_hash, pw_salt = hash_password(resolved_password)
+                if not raw_pw:
+                    continue
+                pw_hash, pw_salt = hash_password(raw_pw)
                 cur = conn.execute(
                     """
                     INSERT INTO users
@@ -510,7 +586,7 @@ def bootstrap_app(
                     (uname, full_name, pw_hash, pw_salt, role, dept_id, u_dist, u_mnd, email, now_str),
                 )
                 uid = int(cur.lastrowid)
-                seeded_creds[email] = resolved_password
+                seeded_creds[email] = raw_pw
 
             if role in ("super_admin", "admin", "employee") and u_dist is not None:
                 unit_type = "district" if role == "super_admin" else "mandal"
@@ -531,17 +607,11 @@ def bootstrap_app(
                         (uid, unit_id, now_str),
                     )
 
-    if generated_random and seeded_creds:
-        _logger.warning(
-            "SEED_PASSWORD not configured; generated one-time bootstrap password for %s: %s",
-            ", ".join(seeded_creds.keys()),
-            resolved_password,
-        )
-        print("[BOOTSTRAP] SEED_PASSWORD not set; generated random one-time password:")
-        for email, pw in seeded_creds.items():
-            print(f"  {email}: {pw}")
+    _BOOTSTRAP_RAN = True
+    if not raw_pw:
+        _logger.warning("SEED_PASSWORD is not set in Secrets/env; missing seeded accounts were not created.")
     elif seeded_creds:
-        _logger.info("Bootstrap ensured %d seeded account(s) from configured SEED_PASSWORD.", len(seeded_creds))
+        _logger.info("Bootstrap ensured %d seeded account(s) without printing secrets.", len(seeded_creds))
 
     return seeded_creds
 

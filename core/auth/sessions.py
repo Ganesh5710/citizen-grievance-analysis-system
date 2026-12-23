@@ -145,6 +145,13 @@ def authenticate_user(
             return None, "Wrong email or password"
 
         if not row["is_active"]:
+            if int(row["email_verified"] or 0) == 0:
+                pending_signup = conn.execute(
+                    "SELECT 1 FROM email_otps WHERE user_id = ? AND purpose = 'signup' AND used_at IS NULL LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                if pending_signup is not None:
+                    return None, "Verification code required"
             return None, "Account deactivated"
 
         if needs_password_rehash(row["password_hash"]):
@@ -528,7 +535,9 @@ def verify_email_otp(
     """Verify a 6-digit Email OTP and activate citizen signup accounts on success."""
     _, clean_email = _validate_contact_fields("", email)
     clean_code = sanitize_text(code or "", max_length=20, field_name="OTP").strip()
-    if not clean_email or not clean_code:
+    if not clean_code:
+        raise ValueError("Verification code required")
+    if not clean_email:
         raise ValueError("Invalid or expired verification code.")
 
     now_dt = utc_now(now)
