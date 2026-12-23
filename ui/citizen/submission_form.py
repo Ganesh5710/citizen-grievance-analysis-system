@@ -14,17 +14,14 @@ from core.images import MAX_IMAGES_PER_COMPLAINT
 from core.locations import (
     build_formatted_address,
     get_areas,
-    get_countries,
     get_default_country,
     get_default_state,
     get_districts,
-    get_mandals,
     get_states,
     get_towns_villages,
     lookup_pincode,
 )
 from core.moderation import generate_captcha_challenge, is_captcha_enabled, verify_captcha_answer
-from geo.digipin import check_digipin_against_location
 from ml.classifier import predict_complaint
 from ui.shared import (
     render_html,
@@ -69,7 +66,7 @@ def _render_department_selection(active_depts: list[dict]) -> None:
 
 
 def _render_complaint_form(user: dict, dept: dict) -> None:
-    """Step 2: Structured Address Form (Country > State > District > Mandal > Town/Village > Area > Pincode + DIGIPIN) & photos."""
+    """Step 2: Simplified Address Form (Pincode > State > District > Town/Village > Area/Locality) & photos."""
     col_hdr, col_btn = st.columns([4, 1], vertical_alignment="center")
     with col_hdr:
         st.markdown(f"### Step 2: File Complaint - {dept['name']}")
@@ -81,75 +78,108 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
 
     form_gen = st.session_state.get("citizen_form_gen", 0)
 
-    # Interactive structured address (lives OUTSIDE st.form so cascading & pincode callbacks rerun immediately)
-    st.markdown("#### Structured Address")
-    st.caption(
-        "Privacy notice: House number, street, landmark, and DIGIPIN are personal data visible only to you "
-        "and authorized staff handling your grievance, and are included in your DPDP data export/erasure."
-    )
+    # Interactive address cascade (lives OUTSIDE st.form so cascading & pincode callbacks rerun immediately)
+    st.markdown("#### Address Details")
+    st.caption("Your address is visible only to you and the staff handling your complaint.")
 
-    country_key = f"cit_addr_country_{form_gen}"
+    pin_key = f"cit_addr_pin_{form_gen}"
     state_key = f"cit_addr_state_{form_gen}"
     dist_key = f"cit_addr_dist_{form_gen}"
-    mandal_key = f"cit_addr_mandal_{form_gen}"
     tv_key = f"cit_addr_tv_{form_gen}"
     area_key = f"cit_addr_area_{form_gen}"
-    pin_key = f"cit_addr_pin_{form_gen}"
     conflict_key = f"cit_addr_pin_conflict_{form_gen}"
+    edited_key = f"cit_addr_edited_{form_gen}"
+
+    default_country = get_default_country()
+    sel_country_id: int | None = int(default_country["id"]) if default_country and default_country.get("id") is not None else 1
+
+    def _mark_edited(level: str) -> None:
+        cur = set(st.session_state.get(edited_key) or ())
+        cur.add(level)
+        st.session_state[edited_key] = cur
 
     def _clear_children(from_level: str) -> None:
-        order = ("country", "state", "district", "mandal", "tv", "area")
-        keys_map = {
-            "country": state_key,
-            "state": dist_key,
-            "district": mandal_key,
-            "mandal": tv_key,
-            "tv": area_key,
-        }
-        start_idx = order.index(from_level)
-        for lvl in order[start_idx:]:
-            k = keys_map.get(lvl)
-            if k:
+        edited = set(st.session_state.get(edited_key) or ())
+        if from_level == "state":
+            for k in (dist_key, tv_key, area_key):
                 st.session_state[k] = None
-        if from_level in ("country", "state", "district", "mandal", "tv"):
+            edited.difference_update({"district", "tv", "area"})
+        elif from_level == "district":
+            for k in (tv_key, area_key):
+                st.session_state[k] = None
+            edited.difference_update({"tv", "area"})
+        elif from_level == "tv":
             st.session_state[area_key] = None
-            st.session_state.pop(conflict_key, None)
-
-    def _on_country_change() -> None:
-        _clear_children("country")
-        st.session_state[pin_key] = ""
+            edited.discard("area")
+        st.session_state[edited_key] = edited
+        st.session_state.pop(conflict_key, None)
 
     def _on_state_change() -> None:
+        _mark_edited("state")
         _clear_children("state")
         st.session_state[pin_key] = ""
 
     def _on_dist_change() -> None:
+        _mark_edited("district")
         _clear_children("district")
         st.session_state[pin_key] = ""
 
-    def _on_mandal_change() -> None:
-        _clear_children("mandal")
-        st.session_state[pin_key] = ""
-
     def _on_tv_change() -> None:
+        _mark_edited("tv")
         _clear_children("tv")
         st.session_state[pin_key] = ""
 
-    def _apply_pincode_info(pin_info: dict) -> None:
-        st.session_state[country_key] = pin_info["country_id"]
-        st.session_state[state_key] = pin_info["state_id"]
-        st.session_state[dist_key] = pin_info["district_id"]
-        st.session_state[mandal_key] = None
-        st.session_state[tv_key] = None
-        areas_pin = pin_info["areas"]
-        if len(areas_pin) == 1:
-            st.session_state[area_key] = areas_pin[0]["area_id"]
-            if areas_pin[0].get("mandal_id"):
-                st.session_state[mandal_key] = areas_pin[0]["mandal_id"]
-            if areas_pin[0].get("town_village_id"):
-                st.session_state[tv_key] = areas_pin[0]["town_village_id"]
-        else:
-            st.session_state[area_key] = None
+    def _pincode_disagrees(pin_info: dict) -> bool:
+        edited = set(st.session_state.get(edited_key) or ())
+        cur_state = st.session_state.get(state_key)
+        if "state" in edited and cur_state is not None and int(cur_state) != int(pin_info["state_id"]):
+            return True
+        cur_dist = st.session_state.get(dist_key)
+        if cur_dist is not None and int(cur_dist) != int(pin_info["district_id"]):
+            return True
+        pin_areas = pin_info.get("areas") or []
+        cur_tv = st.session_state.get(tv_key)
+        if cur_tv is not None:
+            tv_ids_in_pin = {
+                int(a["town_village_id"]) for a in pin_areas if a.get("town_village_id") is not None
+            }
+            if tv_ids_in_pin and int(cur_tv) not in tv_ids_in_pin:
+                return True
+        cur_area = st.session_state.get(area_key)
+        if cur_area is not None and int(cur_area) not in {int(a["area_id"]) for a in pin_areas}:
+            return True
+        return False
+
+    def _apply_pincode_info(pin_info: dict, *, preserve_edited: bool = True) -> None:
+        edited = set(st.session_state.get(edited_key) or ()) if preserve_edited else set()
+        if not preserve_edited:
+            st.session_state[edited_key] = set()
+
+        if "state" not in edited or st.session_state.get(state_key) is None:
+            st.session_state[state_key] = pin_info["state_id"]
+        if "district" not in edited or st.session_state.get(dist_key) is None:
+            st.session_state[dist_key] = pin_info["district_id"]
+
+        pin_areas = pin_info.get("areas") or []
+        if "tv" not in edited or st.session_state.get(tv_key) is None:
+            tv_candidates = sorted(
+                {int(a["town_village_id"]) for a in pin_areas if a.get("town_village_id") is not None}
+            )
+            st.session_state[tv_key] = tv_candidates[0] if len(tv_candidates) == 1 else None
+
+        chosen_tv = st.session_state.get(tv_key)
+        if "area" not in edited or st.session_state.get(area_key) is None:
+            matching_areas = (
+                [a for a in pin_areas if a.get("town_village_id") == chosen_tv]
+                if chosen_tv is not None
+                else pin_areas
+            )
+            if len(matching_areas) == 1:
+                st.session_state[area_key] = matching_areas[0]["area_id"]
+            elif len(pin_areas) == 1:
+                st.session_state[area_key] = pin_areas[0]["area_id"]
+            else:
+                st.session_state[area_key] = None
         st.session_state.pop(conflict_key, None)
 
     def _on_pincode_change() -> None:
@@ -158,39 +188,30 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
         if len(raw_p) == 6 and raw_p.isdigit():
             pin_info = lookup_pincode(raw_p)
             if pin_info is not None:
-                cur_dist = st.session_state.get(dist_key)
-                if cur_dist is not None and int(cur_dist) != int(pin_info["district_id"]):
+                if _pincode_disagrees(pin_info):
                     st.session_state[conflict_key] = pin_info
                 else:
-                    _apply_pincode_info(pin_info)
+                    _apply_pincode_info(pin_info, preserve_edited=True)
 
-    countries = get_countries(active_only=True)
-    default_country = get_default_country()
-    if country_key not in st.session_state and default_country:
-        st.session_state[country_key] = default_country["id"]
-
-    sel_country_id: int | None = st.session_state.get(country_key)
     sel_state_id: int | None = None
     sel_district_id: int | None = None
     sel_mandal_id: int | None = None
     sel_tv_id: int | None = None
     sel_area_id: int | None = None
     sel_pincode: str = ""
-    centroid_lat: float | None = None
-    centroid_lon: float | None = None
+    area_required: bool = False
+    village_missing_mandal: bool = False
     area_name_lbl = ""
     tv_name_lbl = ""
-    mandal_name_lbl = ""
     dist_name_lbl = ""
     state_name_lbl = ""
-    country_name_lbl = ""
     pin_lookup_info: dict | None = None
 
-    # Top Pincode Lookup box (auto-fills Country/State/District/Area or detects conflict)
+    # 1. Pincode (6 digits, optional, auto-fills the rest)
     p_col1, p_col2 = st.columns([1, 2], vertical_alignment="bottom")
     with p_col1:
         entered_pin = st.text_input(
-            "6-Digit Pincode (auto-fills address)",
+            "Pincode (6 digits, optional — auto-fills address)",
             max_chars=6,
             placeholder="e.g. 522002",
             key=pin_key,
@@ -207,7 +228,7 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                 elif len(pin_lookup_info["areas"]) > 1 and st.session_state.get(area_key) is None:
                     st.info(
                         f"Pincode {entered_pin} covers {len(pin_lookup_info['areas'])} areas in "
-                        f"{pin_lookup_info['district_name']}. Please select your Area / Post Office below."
+                        f"{pin_lookup_info['district_name']}. Please select your Town / Village and Area below."
                     )
                 else:
                     st.caption(
@@ -218,59 +239,47 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
     if conflict_info:
         st.warning(
             f"Pincode {conflict_info['pincode']} belongs to {conflict_info['district_name']}, "
-            f"{conflict_info['state_name']}, which differs from your selected District."
+            f"{conflict_info['state_name']}, which disagrees with your selected location."
         )
         if st.button(
             f"Use Pincode Location ({conflict_info['district_name']}, {conflict_info['state_name']})",
             key=f"cit_apply_pin_conflict_{form_gen}",
             type="primary",
         ):
-            _apply_pincode_info(conflict_info)
+            _apply_pincode_info(conflict_info, preserve_edited=False)
             st.rerun()
 
-    # Cascading Dropdowns (hidden when a child level has no rows in DB)
-    if countries:
-        c_ids = [c["id"] for c in countries]
-        c_lbls = {c["id"]: c["name"] for c in countries}
-        if st.session_state.get(country_key) not in c_ids:
-            st.session_state[country_key] = default_country["id"] if (default_country and default_country["id"] in c_ids) else c_ids[0]
+    # 2. State (default Andhra Pradesh) & 3. District (required)
+    states = get_states(country_id=sel_country_id, active_only=True)
+    if not states:
+        states = get_states(active_only=True)
+    default_state = get_default_state(country_id=sel_country_id)
 
-        r1c1, r1c2, r1c3 = st.columns(3)
+    if states:
+        s_ids = [s["id"] for s in states]
+        s_lbls = {s["id"]: s["name"] for s in states}
+        if state_key not in st.session_state or st.session_state.get(state_key) not in s_ids:
+            st.session_state[state_key] = default_state["id"] if (default_state and default_state["id"] in s_ids) else s_ids[0]
+
+        r1c1, r1c2 = st.columns(2)
         with r1c1:
-            sel_country_id = st.selectbox(
-                "Country",
-                options=c_ids,
-                format_func=lambda cid: c_lbls.get(cid, str(cid)),
-                key=country_key,
-                on_change=_on_country_change,
+            sel_state_id = st.selectbox(
+                "State",
+                options=s_ids,
+                format_func=lambda sid: s_lbls.get(sid, str(sid)),
+                key=state_key,
+                on_change=_on_state_change,
             )
-            country_name_lbl = c_lbls.get(sel_country_id, "")
-
-        states = get_states(country_id=sel_country_id, active_only=True)
-        default_state = get_default_state(country_id=sel_country_id)
-        if states:
-            s_ids = [s["id"] for s in states]
-            s_lbls = {s["id"]: s["name"] for s in states}
-            if state_key not in st.session_state or st.session_state.get(state_key) not in s_ids:
-                st.session_state[state_key] = default_state["id"] if (default_state and default_state["id"] in s_ids) else s_ids[0]
-            with r1c2:
-                sel_state_id = st.selectbox(
-                    "State",
-                    options=s_ids,
-                    format_func=lambda sid: s_lbls.get(sid, str(sid)),
-                    key=state_key,
-                    on_change=_on_state_change,
-                )
-                state_name_lbl = s_lbls.get(sel_state_id, "")
+            state_name_lbl = s_lbls.get(sel_state_id, "")
 
         districts = get_districts(sel_state_id, active_only=True) if sel_state_id is not None else []
-        if districts:
-            d_ids = [None, *[d["id"] for d in districts]]
-            d_lbls = {None: "-- Select District --", **{d["id"]: d["name"] for d in districts}}
-            d_map = {d["id"]: d for d in districts}
-            if st.session_state.get(dist_key) not in d_ids:
-                st.session_state[dist_key] = None
-            with r1c3:
+        with r1c2:
+            if districts:
+                d_ids = [None, *[d["id"] for d in districts]]
+                d_lbls = {None: "-- Select District --", **{d["id"]: d["name"] for d in districts}}
+                d_map = {d["id"]: d for d in districts}
+                if st.session_state.get(dist_key) not in d_ids:
+                    st.session_state[dist_key] = None
                 sel_district_id = st.selectbox(
                     "District *",
                     options=d_ids,
@@ -279,98 +288,93 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                     on_change=_on_dist_change,
                 )
                 if sel_district_id is not None:
-                    d_obj = d_map[sel_district_id]
-                    dist_name_lbl = d_obj["name"]
-                    centroid_lat = d_obj.get("latitude")
-                    centroid_lon = d_obj.get("longitude")
+                    dist_name_lbl = d_map[sel_district_id]["name"]
+            else:
+                st.caption("No districts available for the selected State.")
 
-        # Sub-district (Mandal) -> Town/Village -> Area/Locality row (levels with 0 rows skipped)
+        # 4. Town / Village (required) & 5. Area / Locality (required if areas exist, else optional)
         if sel_district_id is not None:
-            mandals = get_mandals(sel_district_id, active_only=True)
-            sub_cols = st.columns(3)
-            col_cursor = 0
-
-            if mandals:
-                m_ids = [None, *[m["id"] for m in mandals]]
-                m_lbls = {None: "-- All / Select Sub-district --", **{m["id"]: m["name"] for m in mandals}}
-                if st.session_state.get(mandal_key) not in m_ids:
-                    st.session_state[mandal_key] = None
-                with sub_cols[col_cursor]:
-                    sel_mandal_id = st.selectbox(
-                        "Sub-district (Mandal / Taluk)",
-                        options=m_ids,
-                        format_func=lambda mid: m_lbls.get(mid, str(mid)),
-                        key=mandal_key,
-                        on_change=_on_mandal_change,
-                    )
-                    if sel_mandal_id is not None:
-                        mandal_name_lbl = m_lbls.get(sel_mandal_id, "")
-                col_cursor += 1
-
-            tvs = get_towns_villages(sel_district_id, mandal_id=sel_mandal_id, active_only=True)
-            if tvs:
-                tv_ids = [None, *[tv["id"] for tv in tvs]]
-                tv_lbls = {None: "-- Select Town / Village --", **{tv["id"]: tv["name"] for tv in tvs}}
-                if st.session_state.get(tv_key) not in tv_ids:
-                    st.session_state[tv_key] = None
-                with sub_cols[col_cursor]:
+            r2c1, r2c2 = st.columns(2)
+            tvs = get_towns_villages(sel_district_id, active_only=True)
+            with r2c1:
+                if tvs:
+                    tv_ids = [None, *[t["id"] for t in tvs]]
+                    tv_lbls = {None: "-- Select Town / Village --", **{t["id"]: t["name"] for t in tvs}}
+                    tv_map = {t["id"]: t for t in tvs}
+                    if st.session_state.get(tv_key) not in tv_ids:
+                        st.session_state[tv_key] = None
                     sel_tv_id = st.selectbox(
-                        "Town / Village",
+                        "Town / Village *",
                         options=tv_ids,
                         format_func=lambda tid: tv_lbls.get(tid, str(tid)),
                         key=tv_key,
                         on_change=_on_tv_change,
                     )
-                    if sel_tv_id is not None:
-                        tv_name_lbl = tv_lbls.get(sel_tv_id, "")
-                col_cursor += 1
+                    if sel_tv_id is not None and sel_tv_id in tv_map:
+                        tv_obj = tv_map[sel_tv_id]
+                        tv_name_lbl = tv_obj["name"]
+                        sel_mandal_id = tv_obj.get("mandal_id")
+                        if sel_mandal_id is None:
+                            village_missing_mandal = True
+                            st.error(
+                                f"Town / Village '{tv_name_lbl}' has no mapped mandal and cannot be used for routing. "
+                                "Please select another town or village."
+                            )
+                else:
+                    st.error("No towns or villages are configured for this District.")
 
-            if (
-                pin_lookup_info is not None
-                and int(pin_lookup_info["district_id"]) == int(sel_district_id)
-                and sel_tv_id is None
-                and sel_mandal_id is None
-            ):
-                areas = [
+            pin_areas: list[dict] = []
+            if pin_lookup_info is not None and int(pin_lookup_info["district_id"]) == int(sel_district_id):
+                pin_areas = [
                     {
                         "id": a["area_id"],
                         "name": a["area_name"],
                         "pincode": pin_lookup_info["pincode"],
-                        "latitude": a.get("latitude"),
-                        "longitude": a.get("longitude"),
                         "mandal_id": a.get("mandal_id"),
                         "town_village_id": a.get("town_village_id"),
                     }
                     for a in pin_lookup_info["areas"]
                 ]
+
+            tv_areas = (
+                get_areas(sel_district_id, mandal_id=sel_mandal_id, town_village_id=sel_tv_id, active_only=True)
+                if sel_tv_id is not None
+                else []
+            )
+            if pin_areas:
+                if sel_tv_id is not None:
+                    matching_pin = [a for a in pin_areas if a.get("town_village_id") == sel_tv_id]
+                    areas = matching_pin if matching_pin else pin_areas
+                else:
+                    areas = pin_areas
             else:
-                areas = get_areas(
-                    sel_district_id,
-                    mandal_id=sel_mandal_id,
-                    town_village_id=sel_tv_id,
-                    active_only=True,
-                )
+                areas = tv_areas
 
-            if areas:
-                a_ids = [None, *[a["id"] for a in areas]]
-                a_lbls = {
-                    None: "-- Select Area / Locality --",
-                    **{a["id"]: f"{a['name']} ({a.get('pincode') or ''})" for a in areas},
-                }
-                a_map = {a["id"]: a for a in areas}
-                if st.session_state.get(area_key) not in a_ids:
-                    st.session_state[area_key] = None
+            with r2c2:
+                if areas:
+                    area_required = True
+                    a_ids = [None, *[a["id"] for a in areas]]
+                    a_lbls = {
+                        None: "-- Select Area / Locality --",
+                        **{
+                            a["id"]: f"{a['name']} ({a['pincode']})" if a.get("pincode") else a["name"]
+                            for a in areas
+                        },
+                    }
+                    a_map = {a["id"]: a for a in areas}
+                    if st.session_state.get(area_key) not in a_ids:
+                        st.session_state[area_key] = None
 
-                def _on_area_change() -> None:
-                    chosen_aid = st.session_state.get(area_key)
-                    if chosen_aid in a_map:
-                        a_pin = str(a_map[chosen_aid].get("pincode") or "").strip()
-                        if a_pin and not st.session_state.get(pin_key):
-                            st.session_state[pin_key] = a_pin
+                    def _on_area_change() -> None:
+                        _mark_edited("area")
+                        chosen_aid = st.session_state.get(area_key)
+                        if chosen_aid in a_map:
+                            a_pin = str(a_map[chosen_aid].get("pincode") or "").strip()
+                            if a_pin and not st.session_state.get(pin_key):
+                                st.session_state[pin_key] = a_pin
 
-                with sub_cols[min(col_cursor, 2)]:
                     sel_area_id = st.selectbox(
-                        "Area / Locality (Post Office / Ward)",
+                        "Area / Locality *",
                         options=a_ids,
                         format_func=lambda aid: a_lbls.get(aid, str(aid)),
                         key=area_key,
@@ -379,60 +383,21 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                     if sel_area_id is not None and sel_area_id in a_map:
                         ca = a_map[sel_area_id]
                         area_name_lbl = ca["name"]
-                        sel_pincode = str(ca.get("pincode") or "").strip() or entered_pin
-                        if ca.get("latitude") is not None and ca.get("longitude") is not None:
-                            centroid_lat = ca["latitude"]
-                            centroid_lon = ca["longitude"]
+                        sel_pincode = entered_pin or str(ca.get("pincode") or "").strip() or sel_pincode
+                elif sel_tv_id is not None:
+                    st.caption("Area / Locality: Optional (no areas listed for this town/village).")
     else:
         st.caption("Location directory not yet loaded.")
 
-    if not sel_pincode and len(entered_pin) == 6 and entered_pin.isdigit():
+    if len(entered_pin) == 6 and entered_pin.isdigit():
         sel_pincode = entered_pin
 
-    # Free-text structured address fields + optional DIGIPIN (NO map picker anywhere)
-    ft1, ft2 = st.columns(2)
-    house_no = ft1.text_input(
-        "House / Door / Flat Number (optional)",
-        max_chars=80,
-        placeholder="e.g. D.No. 4-12 / Flat 202",
-        key=f"cit_addr_house_{form_gen}",
-    )
-    street = ft2.text_input(
-        "Street / Colony / Road (optional if Landmark given)",
-        max_chars=150,
-        placeholder="e.g. Arundelpet 2nd Line",
-        key=f"cit_addr_street_{form_gen}",
-    )
-    ft3, ft4 = st.columns([2, 1])
-    landmark = ft3.text_input(
-        "Landmark or Locality Description (required if no Street is entered)",
-        max_chars=200,
-        placeholder="e.g. Opposite ZP High School / Near Water Tank",
-        key=f"cit_addr_landmark_{form_gen}",
-    )
-    digipin_input = ft4.text_input(
-        "DIGIPIN (optional, 10 chars)",
-        max_chars=14,
-        placeholder="e.g. 4T396F42L7 or 4T3-96F-42L7",
-        key=f"cit_addr_digipin_{form_gen}",
-    ).strip()
-
-    dp_preview = check_digipin_against_location(digipin_input, centroid_lat, centroid_lon)
-    if dp_preview["provided"] and dp_preview["warning"]:
-        st.warning(dp_preview["warning"])
-
     formatted_preview = build_formatted_address(
-        house_no=house_no.strip(),
-        street=street.strip(),
-        landmark=landmark.strip(),
         area_name=area_name_lbl,
         town_village_name=tv_name_lbl,
-        mandal_name=mandal_name_lbl,
         district_name=dist_name_lbl,
         state_name=state_name_lbl,
         pincode=sel_pincode,
-        country_name=country_name_lbl,
-        digipin=dp_preview.get("formatted") or dp_preview.get("normalized") or "",
     )
     if formatted_preview:
         st.info(f"**Address Summary (Review before submitting):** {formatted_preview}")
@@ -501,18 +466,27 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
             st.session_state[f"cit_cap_{form_gen}"] = generate_captcha_challenge()
             return
         text_stripped = complaint_text.strip()
-        house_stripped = house_no.strip()
-        street_stripped = street.strip()
-        landmark_stripped = landmark.strip()
 
         if len(text_stripped) < 10:
             st.error("Please describe your complaint in at least 10 characters.")
             return
-        if countries and not sel_pincode and sel_district_id is None:
-            st.error("Please enter a valid 6-digit pincode or select a District.")
+        if states and sel_district_id is None:
+            st.error("Please select a District.")
             return
-        if not street_stripped and not landmark_stripped:
-            st.error("Please enter either a Street / Colony / Road or a Landmark / Locality description.")
+        if states and sel_tv_id is None:
+            st.error("Please select a Town / Village.")
+            return
+        if village_missing_mandal or (sel_tv_id is not None and sel_mandal_id is None):
+            st.error(
+                "The selected Town / Village has no mapped mandal and cannot be saved. "
+                "Please choose another town or village."
+            )
+            return
+        if area_required and sel_area_id is None:
+            st.error("Please select an Area / Locality.")
+            return
+        if entered_pin and not (len(entered_pin) == 6 and entered_pin.isdigit()):
+            st.error("Pincode must be exactly 6 digits.")
             return
         if uploaded_files and len(uploaded_files) > MAX_IMAGES_PER_COMPLAINT:
             st.error(f"You can attach at most {MAX_IMAGES_PER_COMPLAINT} photos per complaint.")
@@ -522,7 +496,6 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
             sim_res = find_similar_open_complaints(
                 dept["id"],
                 text_stripped,
-                digipin=digipin_input or None,
                 pincode=sel_pincode or None,
                 state_id=sel_state_id,
                 district_id=sel_district_id,
@@ -536,10 +509,6 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                     "dept_id": dept["id"],
                     "dept_name": dept["name"],
                     "text": text_stripped,
-                    "house_no": house_stripped,
-                    "street": street_stripped,
-                    "landmark": landmark_stripped,
-                    "digipin": digipin_input,
                     "files": [
                         (f.name, f.getvalue()) for f in (uploaded_files or [])
                     ],
@@ -568,11 +537,7 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                 mandal_id=sel_mandal_id,
                 town_village_id=sel_tv_id,
                 area_id=sel_area_id,
-                house_no=house_stripped,
-                street=street_stripped,
-                landmark=landmark_stripped,
-                digipin=digipin_input,
-                require_street_or_landmark=True,
+                require_village=bool(states),
             )
             saved = next(
                 (c for c in get_complaints(user) if c["incident_id"] == incident_id),
@@ -588,8 +553,6 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                     f" Note: AI suggested '{saved['ml_suggested_department']}' ({conf_pct}% confidence); "
                     "an administrator may review category routing if needed."
                 )
-            if saved and saved.get("digipin_flagged"):
-                ml_hint += " Note: Entered DIGIPIN was flagged as unverified/outside area for staff review."
             est_info = predict_resolution_hours(
                 dept["name"],
                 priority_text,
@@ -670,11 +633,7 @@ def _render_complaint_form(user: dict, dept: dict) -> None:
                         mandal_id=dup_ctx["mandal_id"],
                         town_village_id=dup_ctx.get("town_village_id"),
                         area_id=dup_ctx["area_id"],
-                        house_no=dup_ctx.get("house_no", ""),
-                        street=dup_ctx.get("street", ""),
-                        landmark=dup_ctx.get("landmark", ""),
-                        digipin=dup_ctx.get("digipin", ""),
-                        require_street_or_landmark=True,
+                        require_village=bool(states),
                     )
                     st.session_state.pop("citizen_dup_check", None)
                     st.session_state["citizen_last_ticket"] = {

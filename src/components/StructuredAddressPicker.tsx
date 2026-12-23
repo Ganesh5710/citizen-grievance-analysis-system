@@ -12,29 +12,30 @@ import type {
 interface Props {
   value: StructuredAddressValue;
   onChange: (next: StructuredAddressValue) => void;
-  showFreeText?: boolean;
+  onMetaChange?: (meta: {
+    areaRequired: boolean;
+    villageMissingMandal: boolean;
+  }) => void;
 }
 
 export function StructuredAddressPicker({
   value,
   onChange,
-  showFreeText = true,
+  onMetaChange,
 }: Props) {
-  const [countries, setCountries] = useState<LocationOption[]>([]);
   const [states, setStates] = useState<LocationOption[]>([]);
   const [districts, setDistricts] = useState<LocationOption[]>([]);
-  const [mandals, setMandals] = useState<LocationOption[]>([]);
   const [towns, setTowns] = useState<LocationOption[]>([]);
   const [areas, setAreas] = useState<LocationOption[]>([]);
+  const [editedFields, setEditedFields] = useState<Set<string>>(new Set());
 
   const [pinError, setPinError] = useState<string>("");
   const [pinInfo, setPinInfo] = useState<PincodeLookupResult | null>(null);
   const [pinConflict, setPinConflict] = useState<PincodeLookupResult | null>(
     null,
   );
-  const [digipinWarning, setDigipinWarning] = useState<string>("");
 
-  // Load countries on mount
+  // Resolve DEFAULT_COUNTRY automatically under the hood
   useEffect(() => {
     let active = true;
     apiFetch<{ countries: LocationOption[]; default_country_id: number | null }>(
@@ -42,7 +43,6 @@ export function StructuredAddressPicker({
     )
       .then((res) => {
         if (!active) return;
-        setCountries(res.countries);
         if (value.country_id === null && res.countries.length > 0) {
           const defId = res.default_country_id ?? res.countries[0].id;
           onChange({ ...value, country_id: defId });
@@ -103,35 +103,15 @@ export function StructuredAddressPicker({
     };
   }, [value.state_id]);
 
-  // Load mandals and towns when district changes
+  // Load towns/villages directly under selected district
   useEffect(() => {
     if (value.district_id === null) {
-      setMandals([]);
       setTowns([]);
       setAreas([]);
       return;
     }
     let active = true;
-    apiFetch<LocationOption[]>(
-      `/api/locations/mandals?district_id=${value.district_id}`,
-    )
-      .then((list) => {
-        if (active) setMandals(list);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [value.district_id]);
-
-  useEffect(() => {
-    if (value.district_id === null) {
-      setTowns([]);
-      return;
-    }
-    let active = true;
     const qs = new URLSearchParams({ district_id: String(value.district_id) });
-    if (value.mandal_id !== null) qs.set("mandal_id", String(value.mandal_id));
     apiFetch<LocationOption[]>(`/api/locations/towns-villages?${qs.toString()}`)
       .then((list) => {
         if (active) setTowns(list);
@@ -140,23 +120,45 @@ export function StructuredAddressPicker({
     return () => {
       active = false;
     };
-  }, [value.district_id, value.mandal_id]);
+  }, [value.district_id]);
 
-  // Load areas scoped to pincode/district/mandal/town
+  // Load areas scoped to pincode or district + town/village
   useEffect(() => {
     if (value.district_id === null && !/^\d{6}$/.test(value.pincode)) {
       setAreas([]);
       return;
     }
     let active = true;
-    const qs = new URLSearchParams();
-    if (/^\d{6}$/.test(value.pincode) && pinInfo) {
-      qs.set("pincode", value.pincode);
-    } else {
-      if (value.district_id !== null) qs.set("district_id", String(value.district_id));
-      if (value.mandal_id !== null) qs.set("mandal_id", String(value.mandal_id));
-      if (value.town_village_id !== null) qs.set("town_village_id", String(value.town_village_id));
+    if (
+      /^\d{6}$/.test(value.pincode) &&
+      pinInfo &&
+      (value.district_id === null || pinInfo.district_id === value.district_id)
+    ) {
+      const pinAreas: LocationOption[] = pinInfo.areas.map((a) => ({
+        id: a.area_id,
+        name: a.area_name,
+        district_id: pinInfo.district_id,
+        mandal_id: a.mandal_id ?? null,
+        town_village_id: a.town_village_id ?? null,
+        pincode: pinInfo.pincode,
+        latitude: a.latitude ?? null,
+        longitude: a.longitude ?? null,
+      }));
+      const matched =
+        value.town_village_id !== null
+          ? pinAreas.filter((a) => a.town_village_id === value.town_village_id)
+          : pinAreas;
+      setAreas(matched.length > 0 ? matched : pinAreas);
+      return;
     }
+    if (value.district_id === null || value.town_village_id === null) {
+      setAreas([]);
+      return;
+    }
+    const qs = new URLSearchParams({
+      district_id: String(value.district_id),
+      town_village_id: String(value.town_village_id),
+    });
     apiFetch<LocationOption[]>(`/api/locations/areas?${qs.toString()}`)
       .then((list) => {
         if (active) setAreas(list);
@@ -165,47 +167,112 @@ export function StructuredAddressPicker({
     return () => {
       active = false;
     };
-  }, [value.district_id, value.mandal_id, value.town_village_id, value.pincode, pinInfo]);
+  }, [value.district_id, value.town_village_id, value.pincode, pinInfo]);
 
-  // DIGIPIN check against selected area/district centroid
+  const selectedTownObj = towns.find((t) => t.id === value.town_village_id);
+  const villageMissingMandal = Boolean(
+    selectedTownObj &&
+      (selectedTownObj.mandal_id === null ||
+        selectedTownObj.mandal_id === undefined),
+  );
+
   useEffect(() => {
-    const dp = value.digipin.trim();
-    if (!dp) {
-      setDigipinWarning("");
-      return;
-    }
-    const areaObj = areas.find((a) => a.id === value.area_id);
-    const distObj = districts.find((d) => d.id === value.district_id);
-    const lat = areaObj?.latitude ?? distObj?.latitude ?? null;
-    const lon = areaObj?.longitude ?? distObj?.longitude ?? null;
-    const qs = new URLSearchParams({ digipin: dp });
-    if (lat !== null && lat !== undefined && lon !== null && lon !== undefined) {
-      qs.set("lat", String(lat));
-      qs.set("lon", String(lon));
-    }
-    const timer = setTimeout(() => {
-      apiFetch<{ warning?: string }>(`/api/locations/digipin-check?${qs.toString()}`)
-        .then((res) => setDigipinWarning(res.warning || ""))
-        .catch(() => {});
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [value.digipin, value.area_id, value.district_id, areas, districts]);
+    onMetaChange?.({
+      areaRequired: areas.length > 0,
+      villageMissingMandal,
+    });
+  }, [areas.length, villageMissingMandal, onMetaChange]);
 
-  const applyPincodeResult = (info: PincodeLookupResult, rawPin: string) => {
-    const single = info.areas.length === 1 ? info.areas[0] : null;
-    const distMatch = districts.find((d) => d.id === info.district_id);
+  const pincodeDisagrees = (info: PincodeLookupResult): boolean => {
+    if (
+      editedFields.has("state") &&
+      value.state_id !== null &&
+      value.state_id !== info.state_id
+    ) {
+      return true;
+    }
+    if (value.district_id !== null && value.district_id !== info.district_id) {
+      return true;
+    }
+    if (value.town_village_id !== null) {
+      const tvSet = new Set(
+        info.areas
+          .map((a) => a.town_village_id)
+          .filter((id): id is number => id !== null && id !== undefined),
+      );
+      if (tvSet.size > 0 && !tvSet.has(value.town_village_id)) {
+        return true;
+      }
+    }
+    if (
+      value.area_id !== null &&
+      !info.areas.some((a) => a.area_id === value.area_id)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const applyPincodeResult = (
+    info: PincodeLookupResult,
+    rawPin: string,
+    preserveEdited: boolean,
+  ) => {
+    const edited = preserveEdited ? editedFields : new Set<string>();
+    if (!preserveEdited) setEditedFields(new Set());
+
+    const nextState =
+      !edited.has("state") || value.state_id === null
+        ? info.state_id
+        : value.state_id;
+    const nextDist =
+      !edited.has("district") || value.district_id === null
+        ? info.district_id
+        : value.district_id;
+
+    let nextTv = value.town_village_id;
+    let nextMandal = value.mandal_id;
+    if (!edited.has("tv") || value.town_village_id === null) {
+      const tvSet = Array.from(
+        new Set(
+          info.areas
+            .map((a) => a.town_village_id)
+            .filter((id): id is number => id !== null && id !== undefined),
+        ),
+      );
+      nextTv = tvSet.length === 1 ? tvSet[0] : null;
+      const matchedArea = info.areas.find((a) => a.town_village_id === nextTv);
+      nextMandal = matchedArea?.mandal_id ?? null;
+    }
+
+    let nextArea = value.area_id;
+    if (!edited.has("area") || value.area_id === null) {
+      const candAreas =
+        nextTv !== null
+          ? info.areas.filter((a) => a.town_village_id === nextTv)
+          : info.areas;
+      if (candAreas.length === 1) {
+        nextArea = candAreas[0].area_id;
+      } else if (info.areas.length === 1) {
+        nextArea = info.areas[0].area_id;
+      } else {
+        nextArea = null;
+      }
+    }
+
+    const distMatch = districts.find((d) => d.id === nextDist);
     setPinConflict(null);
     setPinInfo(info);
     onChange({
       ...value,
       pincode: rawPin,
       country_id: info.country_id,
-      state_id: info.state_id,
-      district_id: info.district_id,
+      state_id: nextState,
+      district_id: nextDist,
       district_name: distMatch?.name ?? info.district_name,
-      mandal_id: single?.mandal_id ?? null,
-      town_village_id: single?.town_village_id ?? null,
-      area_id: single?.area_id ?? null,
+      mandal_id: nextMandal,
+      town_village_id: nextTv,
+      area_id: nextArea,
     });
   };
 
@@ -227,11 +294,11 @@ export function StructuredAddressPicker({
       const info = await apiFetch<PincodeLookupResult>(
         `/api/locations/pincode/${cleaned}`,
       );
-      if (value.district_id !== null && value.district_id !== info.district_id) {
+      if (pincodeDisagrees(info)) {
         setPinInfo(info);
         setPinConflict(info);
       } else {
-        applyPincodeResult(info, cleaned);
+        applyPincodeResult(info, cleaned, true);
       }
     } catch (err) {
       setPinInfo(null);
@@ -245,42 +312,37 @@ export function StructuredAddressPicker({
 
   const selectedDistName =
     districts.find((d) => d.id === value.district_id)?.name ?? "";
-  const selectedMandalName =
-    mandals.find((m) => m.id === value.mandal_id)?.name ?? "";
-  const selectedTownName =
-    towns.find((t) => t.id === value.town_village_id)?.name ?? "";
+  const selectedTownName = selectedTownObj?.name ?? "";
   const selectedAreaName =
     areas.find((a) => a.id === value.area_id)?.name ?? "";
   const selectedStateName =
     states.find((s) => s.id === value.state_id)?.name ?? "";
-  const selectedCountryName =
-    countries.find((c) => c.id === value.country_id)?.name ?? "";
 
   const summaryParts = [
-    value.house_no.trim(),
-    value.street.trim(),
-    value.landmark.trim(),
     selectedAreaName,
     selectedTownName,
-    selectedMandalName,
     selectedDistName,
     selectedStateName,
     value.pincode.trim(),
-    selectedCountryName,
-    value.digipin.trim() ? `DIGIPIN: ${value.digipin.trim().toUpperCase()}` : "",
   ].filter(Boolean);
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center gap-2 text-sm font-semibold">
-        <MapPin className="h-4 w-4 text-blue-500" />
-        <span>Structured Address (Andhra Pradesh / India Post Directory)</span>
+      <div>
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <MapPin className="h-4 w-4 text-blue-500" />
+          <span>Address Details</span>
+        </div>
+        <p className="mt-1 text-xs cgs-muted">
+          Your address is visible only to you and the staff handling your complaint.
+        </p>
       </div>
 
+      {/* 1. Pincode (6 digits, optional, auto-fills the rest) */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div>
           <label className="mb-1 block text-xs font-medium cgs-muted">
-            6-Digit Pincode (auto-fills address)
+            Pincode (6 digits, optional — auto-fills address)
           </label>
           <input
             type="text"
@@ -311,13 +373,13 @@ export function StructuredAddressPicker({
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               Pincode {pinConflict.pincode} belongs to{" "}
-              <strong>{pinConflict.district_name}</strong>, which differs from
-              your selected district.
+              <strong>{pinConflict.district_name}</strong>,{" "}
+              {pinConflict.state_name}, which disagrees with your selected location.
             </span>
           </div>
           <button
             type="button"
-            onClick={() => applyPincodeResult(pinConflict, value.pincode)}
+            onClick={() => applyPincodeResult(pinConflict, value.pincode, false)}
             className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
           >
             Use Pincode Location ({pinConflict.district_name})
@@ -325,38 +387,8 @@ export function StructuredAddressPicker({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <div>
-          <label className="mb-1 block text-xs font-medium cgs-muted">
-            Country
-          </label>
-          <select
-            className="cgs-input"
-            value={value.country_id ?? ""}
-            onChange={(e) => {
-              const cid = e.target.value ? Number(e.target.value) : null;
-              setPinInfo(null);
-              setPinConflict(null);
-              onChange({
-                ...value,
-                country_id: cid,
-                state_id: null,
-                district_id: null,
-                mandal_id: null,
-                town_village_id: null,
-                area_id: null,
-                pincode: "",
-              });
-            }}
-          >
-            {countries.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
+      {/* 2. State & 3. District */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <label className="mb-1 block text-xs font-medium cgs-muted">
             State
@@ -366,6 +398,7 @@ export function StructuredAddressPicker({
             value={value.state_id ?? ""}
             onChange={(e) => {
               const sid = e.target.value ? Number(e.target.value) : null;
+              setEditedFields(new Set(["state"]));
               setPinInfo(null);
               setPinConflict(null);
               onChange({
@@ -397,6 +430,13 @@ export function StructuredAddressPicker({
             onChange={(e) => {
               const did = e.target.value ? Number(e.target.value) : null;
               const dObj = districts.find((d) => d.id === did);
+              setEditedFields((prev) => {
+                const next = new Set(prev);
+                next.add("district");
+                next.delete("tv");
+                next.delete("area");
+                return next;
+              });
               setPinInfo(null);
               setPinConflict(null);
               onChange({
@@ -420,82 +460,75 @@ export function StructuredAddressPicker({
         </div>
       </div>
 
+      {/* 4. Town / Village & 5. Area / Locality */}
       {value.district_id !== null && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {mandals.length > 0 && (
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                Sub-district / Mandal
-              </label>
-              <select
-                className="cgs-input"
-                value={value.mandal_id ?? ""}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    mandal_id: e.target.value ? Number(e.target.value) : null,
-                    town_village_id: null,
-                    area_id: null,
-                  })
-                }
-              >
-                <option value="">-- All / Select Mandal --</option>
-                {mandals.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium cgs-muted">
+              Town / Village *
+            </label>
+            <select
+              className="cgs-input"
+              value={value.town_village_id ?? ""}
+              onChange={(e) => {
+                const tid = e.target.value ? Number(e.target.value) : null;
+                const tObj = towns.find((t) => t.id === tid);
+                setEditedFields((prev) => {
+                  const next = new Set(prev);
+                  next.add("tv");
+                  next.delete("area");
+                  return next;
+                });
+                setPinConflict(null);
+                onChange({
+                  ...value,
+                  town_village_id: tid,
+                  mandal_id: tObj?.mandal_id ?? null,
+                  area_id: null,
+                });
+              }}
+            >
+              <option value="">-- Select Town / Village --</option>
+              {towns.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            {villageMissingMandal && (
+              <p className="mt-1 text-xs font-medium text-rose-500">
+                Selected Town / Village has no mapped mandal and cannot be saved.
+              </p>
+            )}
+          </div>
 
-          {towns.length > 0 && (
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                Town / Village
-              </label>
-              <select
-                className="cgs-input"
-                value={value.town_village_id ?? ""}
-                onChange={(e) =>
-                  onChange({
-                    ...value,
-                    town_village_id: e.target.value
-                      ? Number(e.target.value)
-                      : null,
-                    area_id: null,
-                  })
-                }
-              >
-                <option value="">-- All / Select Town or Village --</option>
-                {towns.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {areas.length > 0 && (
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                Area / Locality (Post Office)
-              </label>
+          <div>
+            <label className="mb-1 block text-xs font-medium cgs-muted">
+              Area / Locality {areas.length > 0 ? "*" : "(optional)"}
+            </label>
+            {areas.length > 0 ? (
               <select
                 className="cgs-input"
                 value={value.area_id ?? ""}
                 onChange={(e) => {
                   const aid = e.target.value ? Number(e.target.value) : null;
                   const aObj = areas.find((a) => a.id === aid);
+                  setEditedFields((prev) => {
+                    const next = new Set(prev);
+                    next.add("area");
+                    return next;
+                  });
                   onChange({
                     ...value,
                     area_id: aid,
-                    pincode: aObj?.pincode ? aObj.pincode : value.pincode,
+                    pincode:
+                      aObj?.pincode && !value.pincode
+                        ? aObj.pincode
+                        : value.pincode,
                   });
                 }}
               >
-                <option value="">-- Select Area --</option>
+                <option value="">-- Select Area / Locality --</option>
                 {areas.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.name}
@@ -503,90 +536,20 @@ export function StructuredAddressPicker({
                   </option>
                 ))}
               </select>
-            </div>
-          )}
+            ) : (
+              <p className="rounded-lg border border-dashed border-[var(--cgs-border)] px-3 py-2 text-xs cgs-muted">
+                No sub-areas listed for this town/village (optional).
+              </p>
+            )}
+          </div>
         </div>
       )}
 
-      {showFreeText && (
-        <>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                House / Door / Flat Number (optional)
-              </label>
-              <input
-                type="text"
-                maxLength={80}
-                value={value.house_no}
-                onChange={(e) =>
-                  onChange({ ...value, house_no: e.target.value })
-                }
-                placeholder="e.g. D.No. 4-12 / Flat 202"
-                className="cgs-input"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                Street / Colony / Road (optional if Landmark given)
-              </label>
-              <input
-                type="text"
-                maxLength={150}
-                value={value.street}
-                onChange={(e) => onChange({ ...value, street: e.target.value })}
-                placeholder="e.g. Arundelpet 2nd Line"
-                className="cgs-input"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                Landmark / Locality Description (required if no Street)
-              </label>
-              <input
-                type="text"
-                maxLength={200}
-                value={value.landmark}
-                onChange={(e) =>
-                  onChange({ ...value, landmark: e.target.value })
-                }
-                placeholder="e.g. Opposite ZP High School / Near Water Tank"
-                className="cgs-input"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium cgs-muted">
-                DIGIPIN (optional, 10 chars)
-              </label>
-              <input
-                type="text"
-                maxLength={14}
-                value={value.digipin}
-                onChange={(e) =>
-                  onChange({ ...value, digipin: e.target.value })
-                }
-                placeholder="e.g. 4T396F42L7"
-                className="cgs-input"
-              />
-            </div>
-          </div>
-
-          {digipinWarning && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
-              {digipinWarning}
-            </div>
-          )}
-
-          {summaryParts.length > 0 && (
-            <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 text-xs">
-              <span className="font-semibold">Address Summary: </span>
-              <span>{summaryParts.join(", ")}</span>
-            </div>
-          )}
-        </>
+      {summaryParts.length > 0 && (
+        <div className="rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 text-xs">
+          <span className="font-semibold">Address Summary: </span>
+          <span>{summaryParts.join(", ")}</span>
+        </div>
       )}
     </div>
   );

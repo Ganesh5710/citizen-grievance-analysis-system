@@ -45,7 +45,7 @@ def build_complaints_df(complaints: list[dict]) -> pd.DataFrame:
         {
             "Incident ID": c.get("incident_id", ""),
             "Description": c.get("text", ""),
-            "Location":    c.get("location", ""),
+            "Location":    c.get("formatted_address") or c.get("location") or "",
             "Department":  c.get("department", "") if c.get("department_is_active", True) else f"{c.get('department', '')} (Inactive)",
             "Priority":    c.get("priority", ""),
             "Status":      c.get("status", ""),
@@ -114,26 +114,47 @@ def render_complaint_card(detail: dict) -> None:
         dur_line = f"<p><b>Extracted Duration:</b> {html.escape(dur_disp)} &mdash; <i>\"{html.escape(dur_txt)}\"</i>{html.escape(conf_str)}</p>"
     reason_line = f'<p class="cgs-muted" style="font-size:13px;"><b>Priority Reason:</b> {html.escape(prio_reason)}</p>' if prio_reason else ""
 
-    dist_name = detail.get("district_name") or ""
-    area_name = detail.get("area_name") or ""
-    pincode_val = detail.get("pincode") or ""
-    mandal_name = detail.get("mandal_name") or ""
-    tv_name = detail.get("town_village_name") or ""
-    state_name = detail.get("state_name") or ""
-    country_name = detail.get("country_name") or ""
-    geo_bits = [x for x in (country_name, state_name, dist_name, mandal_name, tv_name, area_name, f"PIN {pincode_val}" if pincode_val else "") if x]
+    def _clean_opt(val: object) -> str:
+        s = str(val or "").strip()
+        return "" if s.lower() == "none" else s
+
+    dist_name = _clean_opt(detail.get("district_name"))
+    area_name = _clean_opt(detail.get("area_name"))
+    pincode_val = _clean_opt(detail.get("pincode"))
+    mandal_name = _clean_opt(detail.get("mandal_name"))
+    tv_name = _clean_opt(detail.get("town_village_name"))
+    state_name = _clean_opt(detail.get("state_name"))
+    country_name = _clean_opt(detail.get("country_name"))
+    geo_bits = [
+        x
+        for x in (
+            country_name,
+            state_name,
+            dist_name,
+            mandal_name,
+            tv_name,
+            area_name,
+            f"PIN {pincode_val}" if pincode_val else "",
+        )
+        if x
+    ]
     geo_line = f"<p><b>Jurisdiction:</b> {html.escape(' | '.join(geo_bits))}</p>" if geo_bits else ""
 
-    fmt_addr = html.escape(str(detail.get("formatted_address") or detail.get("location") or "Not specified"))
+    raw_fmt_addr = _clean_opt(detail.get("formatted_address")) or _clean_opt(detail.get("location"))
+    fmt_addr_line = f"<p><b>Formatted Address:</b> {html.escape(raw_fmt_addr)}</p>" if raw_fmt_addr else ""
     struct_parts = []
-    if detail.get("house_no"):
-        struct_parts.append(f"<b>House/Flat:</b> {html.escape(str(detail['house_no']))}")
-    if detail.get("street"):
-        struct_parts.append(f"<b>Street/Road:</b> {html.escape(str(detail['street']))}")
-    if detail.get("landmark"):
-        struct_parts.append(f"<b>Landmark:</b> {html.escape(str(detail['landmark']))}")
-    if detail.get("digipin"):
-        dp_lbl = html.escape(str(detail["digipin"]))
+    house_val = _clean_opt(detail.get("house_no"))
+    street_val = _clean_opt(detail.get("street"))
+    landmark_val = _clean_opt(detail.get("landmark"))
+    digipin_val = _clean_opt(detail.get("digipin"))
+    if house_val:
+        struct_parts.append(f"<b>House/Flat:</b> {html.escape(house_val)}")
+    if street_val:
+        struct_parts.append(f"<b>Street/Road:</b> {html.escape(street_val)}")
+    if landmark_val:
+        struct_parts.append(f"<b>Landmark:</b> {html.escape(landmark_val)}")
+    if digipin_val:
+        dp_lbl = html.escape(digipin_val)
         if detail.get("digipin_flagged"):
             dp_lbl += ' <span class="cgs-badge cgs-badge-danger">DIGIPIN Flagged</span>'
         struct_parts.append(f"<b>DIGIPIN:</b> {dp_lbl}")
@@ -173,7 +194,7 @@ def render_complaint_card(detail: dict) -> None:
             </div>
             <p><b>Department:</b> {dept_esc} &nbsp;|&nbsp; <b>Assigned To:</b> {assigned_esc}</p>
             {assign_meta}
-            <p><b>Formatted Address:</b> {fmt_addr}</p>
+            {fmt_addr_line}
             {struct_line}
             {geo_line}
             {instr_line}

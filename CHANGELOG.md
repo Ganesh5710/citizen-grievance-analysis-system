@@ -2,6 +2,13 @@
 
 All notable security, logic, UI, privacy, and code-structure changes completed during the codebase audit and cleanup.
 
+## Unreleased — Simplified Citizen Address Form & Mandal Auto-Derivation
+- **Simplified Address Picker (`ui/citizen/submission_form.py`, `src/components/StructuredAddressPicker.tsx`, `src/components/CitizenPortal.tsx`):**
+  - Reduced visible address fields to the 5-step order: `Pincode` (optional, 6-digit auto-fill without overwriting edited fields unless disagreeing) -> `State` (default Andhra Pradesh) -> `District` (required) -> `Town / Village` (required) -> `Area / Locality` (required when areas exist for the chosen pincode/village, otherwise optional).
+  - Removed Country, Mandal, House/Door number, Street/Colony, Landmark, and DIGIPIN inputs plus DIGIPIN mismatch banners from the citizen submission UI and replaced the privacy caption with the concise single-line notice.
+- **Core Resolution, Routing & Empty-Field Display (`core/locations/queries.py`, `core/complaints/submission.py`, `backend/routers/complaints.py`, `ui/shared/complaint_views.py`, `src/components/ComplaintDetailModal.tsx`):**
+  - Auto-set `DEFAULT_COUNTRY` (`India`), derived `mandal_id` from the selected `Town / Village` across all resolution paths (rejecting villages without a mapped mandal instead of saving `NULL`), removed `"requires street or landmark"` validation and submission-path DIGIPIN flagging while leaving `geo/digipin.py` and the staff DIGIPIN converter intact, formatted address summaries as `"Area, Village, District, State, Pincode"`, resolved coordinates via `area centroid -> district centroid`, and hid empty address fields instead of displaying `"None"` or blank rows.
+
 ## Unreleased — Remove Email & Mobile OTP Login Gate
 - **Direct Password Login (`core/auth/sessions.py`, `app.py`, `backend/routers/auth.py`, `src/components/AuthLanding.tsx`):**
   - Updated `requires_login_otp()` to return `False` for all roles (`state_head`, `super_admin`, `admin`, `employee`, `user`) and removed the login OTP prompt/challenge gate (`staff_login_otp_form`, `pending_staff_otp`, `/api/auth/login/verify-otp`, and empty-email login block) so all accounts sign in directly with email/username + password (no email OTP or mobile OTP required on login).

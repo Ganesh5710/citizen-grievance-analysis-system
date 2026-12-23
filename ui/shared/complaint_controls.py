@@ -507,7 +507,10 @@ def _render_edit_and_delete_controls(user: dict, detail: dict, key_prefix: str) 
             fix_aid = None
             if fix_areas:
                 fa_opts = [None, *[a["id"] for a in fix_areas]]
-                fa_lbls = {None: "-- Keep District Only --", **{a["id"]: f"{a['name']} ({a.get('pincode') or ''})" for a in fix_areas}}
+                fa_lbls = {
+                    None: "-- Keep District Only --",
+                    **{a["id"]: (f"{a['name']} ({a['pincode']})" if a.get("pincode") else a["name"]) for a in fix_areas},
+                }
                 cur_aid = detail.get("area_id") if detail.get("area_id") in fa_opts else None
                 fix_aid = st.selectbox(
                     "Corrected Area / Locality",

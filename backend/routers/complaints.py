@@ -308,7 +308,6 @@ async def create_complaint(
         street=street.strip(),
         landmark=landmark.strip(),
         digipin=digipin.strip(),
-        require_street_or_landmark=True,
     )
     saved = next((c for c in get_complaints(user) if c["incident_id"] == incident_id), None)
     est = None

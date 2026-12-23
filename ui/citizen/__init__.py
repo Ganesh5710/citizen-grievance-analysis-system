@@ -5,39 +5,21 @@ import html
 
 import streamlit as st
 
-from analytics.resolution_predictor import predict_resolution_hours
 from core.chatbot import answer_citizen_query
-from core.clusters import find_similar_open_complaints, support_complaint
 from core.complaints import (
+    get_appeal_for_complaint,
     get_complaint_detail,
     get_complaint_feedback,
     get_complaints,
-    get_appeal_for_complaint,
-    submit_complaint,
     submit_complaint_appeal,
     submit_feedback,
     withdraw_complaint,
 )
-from core.privacy import anonymize_own_account, export_own_data, get_privacy_notice_markdown
-from core.public_status import build_ticket_tracking_url, generate_ticket_qr_png
 from core.departments import get_active_departments
 from core.images import MAX_IMAGES_PER_COMPLAINT, add_images
-from core.locations import (
-    build_formatted_address,
-    get_areas,
-    get_countries,
-    get_default_country,
-    get_default_state,
-    get_districts,
-    get_mandals,
-    get_states,
-    get_towns_villages,
-    lookup_pincode,
-)
-from core.moderation import generate_captcha_challenge, is_captcha_enabled, verify_captcha_answer
+from core.privacy import anonymize_own_account, export_own_data, get_privacy_notice_markdown
+from core.public_status import build_ticket_tracking_url, generate_ticket_qr_png
 from core.sla import AUTO_CLOSE_DAYS, parse_utc
-from geo.digipin import check_digipin_against_location
-from ml.classifier import predict_complaint
 from ui.shared import (
     build_complaints_df,
     render_attachments,

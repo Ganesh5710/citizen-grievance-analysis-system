@@ -174,11 +174,13 @@ export function ComplaintDetailModal({
 
             <div className="rounded-lg border border-[var(--cgs-border)] bg-[var(--cgs-surface-muted)]/40 p-4 space-y-2 text-sm">
               <p className="whitespace-pre-wrap">{c.text}</p>
-              {c.formatted_address && (
-                <p className="text-xs cgs-muted">
-                  <strong>Location:</strong> {c.formatted_address}
-                </p>
-              )}
+              {c.formatted_address &&
+                c.formatted_address.trim() !== "" &&
+                c.formatted_address.trim().toLowerCase() !== "none" && (
+                  <p className="text-xs cgs-muted">
+                    <strong>Location:</strong> {c.formatted_address}
+                  </p>
+                )}
               {c.priority_reason && (
                 <p className="text-xs cgs-muted">
                   <strong>Priority Reason:</strong> {c.priority_reason}

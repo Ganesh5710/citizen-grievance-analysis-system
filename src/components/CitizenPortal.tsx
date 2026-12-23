@@ -50,6 +50,10 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
 
   // Submit form state
   const [addr, setAddr] = useState<StructuredAddressValue>(EMPTY_ADDR);
+  const [addrMeta, setAddrMeta] = useState({
+    areaRequired: false,
+    villageMissingMandal: false,
+  });
   const [text, setText] = useState("");
   const [files, setFiles] = useState<FileList | null>(null);
   const [aiHint, setAiHint] = useState("");
@@ -240,14 +244,22 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
       setSubmitErr("Please describe your complaint in at least 10 characters.");
       return;
     }
-    if (!addr.pincode && addr.district_id === null) {
-      setSubmitErr("Please enter a valid 6-digit pincode or select a District.");
+    if (addr.district_id === null) {
+      setSubmitErr("Please select a District.");
       return;
     }
-    if (!addr.street.trim() && !addr.landmark.trim()) {
+    if (addr.town_village_id === null) {
+      setSubmitErr("Please select a Town / Village.");
+      return;
+    }
+    if (addrMeta.villageMissingMandal || addr.mandal_id === null) {
       setSubmitErr(
-        "Please enter either a Street / Colony / Road or a Landmark.",
+        "The selected Town / Village has no mapped mandal and cannot be saved.",
       );
+      return;
+    }
+    if (addrMeta.areaRequired && addr.area_id === null) {
+      setSubmitErr("Please select an Area / Locality.");
       return;
     }
     if (files && files.length > 3) {
@@ -433,7 +445,11 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
                 </button>
               </div>
 
-              <StructuredAddressPicker value={addr} onChange={setAddr} />
+              <StructuredAddressPicker
+                value={addr}
+                onChange={setAddr}
+                onMetaChange={setAddrMeta}
+              />
 
               <form onSubmit={handleSubmitCheckDuplicates} className="space-y-4">
                 <div>

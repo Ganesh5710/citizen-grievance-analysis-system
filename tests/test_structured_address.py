@@ -224,7 +224,7 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_digipin(16.3, 105.0)  # outside India maxLon 99.5
 
-        # Faraway DIGIPIN (Delhi Dak Bhawan in Guntur complaint) flags for staff review yet STILL submits cleanly
+        # Submission path no longer runs DIGIPIN mismatch flagging and resolves coords area -> district centroid
         p_gnt = loc_mod.lookup_pincode("522002")
         inc = comp_mod.submit_complaint(
             self.cit1,
@@ -232,58 +232,152 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
             "Drinking water pipe burst near canal road junction for 2 days",
             pincode="522002",
             area_id=p_gnt["areas"][0]["area_id"],
-            house_no="12-4",
+            house_no="",
             street="",
-            landmark="Near Canal Road Arch",
-            digipin="39J-49L-L8T4",
-            require_street_or_landmark=True,
+            landmark="",
+            digipin="",
         )
         saved = next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc)
         self.assertEqual(saved["status"], "Awaiting Assignment")
-        self.assertTrue(saved["digipin_flagged"])
-        self.assertEqual(saved["digipin"], "39J-49L-L8T4")
-        self.assertIn("Canal Road Arch", saved["formatted_address"])
+        self.assertFalse(saved["digipin_flagged"])
+        self.assertEqual(saved["coord_source"], "area_centroid")
+        self.assertEqual(saved["country_id"], self.india["id"])
 
-    def test_05_village_landmark_vs_empty_street_and_landmark_and_privacy_export(self):
-        p_krs = loc_mod.lookup_pincode("521126")
-        pagolu_area_id = p_krs["areas"][0]["area_id"]
+        # resolve_location_selection accepts empty street, landmark, house_no, and digipin cleanly
+        res_empty = loc_mod.resolve_location_selection(
+            pincode="522002",
+            state_id=self.ap["id"],
+            district_id=self.guntur_id,
+            area_id=p_gnt["areas"][0]["area_id"],
+            house_no="",
+            street="",
+            landmark="",
+            digipin="",
+        )
+        self.assertEqual(res_empty["district_id"], self.guntur_id)
+        self.assertEqual(res_empty["coord_source"], "area_centroid")
 
-        # Reject when neither street nor landmark given (strict form mode)
+    def test_05_simplified_address_no_pincode_no_area_mandal_routing_and_exports(self):
+        from core import reports as rep_mod
+        from ui.shared.complaint_views import render_complaint_card
+        from unittest.mock import patch
+
+        mandals_gnt = {m["name"]: m["id"] for m in loc_mod.get_mandals(self.guntur_id)}
+        m_gnt_urb = mandals_gnt["Guntur Urban"]
+        m_phirang = mandals_gnt["Phirangipuram"]
+
+        # Two mandal admins in Guntur: Guntur Urban vs Phirangipuram
+        adm_urb = auth_mod.create_user_account(
+            self.sa, "adm_urb_t5", "Urban Admin", "Pass@1234", "admin",
+            district_id=self.guntur_id, mandal_id=m_gnt_urb, email="adm_urb_t5@ap.gov.in",
+        )
+        adm_phg = auth_mod.create_user_account(
+            self.sa, "adm_phg_t5", "Phirang Admin", "Pass@1234", "admin",
+            district_id=self.guntur_id, mandal_id=m_phirang, email="adm_phg_t5@ap.gov.in",
+        )
+
+        # 1) Submit with ONLY pincode, state, district, village, area (empty street/landmark/house_no/digipin allowed)
+        p_gnt = loc_mod.lookup_pincode("522002")
+        arundel_area = next(a for a in p_gnt["areas"] if "Arundelpet" in a["area_name"])
+        inc_full = comp_mod.submit_complaint(
+            self.cit1,
+            self.water_id,
+            "Municipal drinking water line broken in Arundelpet for 2 days",
+            pincode="522002",
+            state_id=self.ap["id"],
+            district_id=self.guntur_id,
+            town_village_id=arundel_area["town_village_id"],
+            area_id=arundel_area["area_id"],
+        )
+        saved_full = next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc_full)
+        self.assertEqual(saved_full["country_id"], self.india["id"])
+        self.assertEqual(saved_full["mandal_id"], m_gnt_urb)
+        self.assertEqual(
+            saved_full["formatted_address"],
+            "Arundelpet S.O, Arundelpet, Guntur, Andhra Pradesh, 522002",
+        )
+
+        # 2) Submit with NO pincode on a village that has NO areas -> derives mandal_id & district_centroid
+        phg_tv = next(t for t in loc_mod.get_towns_villages(self.guntur_id) if t["name"] == "Phirangipuram Town")
+        self.assertEqual(loc_mod.get_areas(self.guntur_id, town_village_id=phg_tv["id"]), [])
+        inc_no_pin_no_area = comp_mod.submit_complaint(
+            self.cit1,
+            self.water_id,
+            "Village borewell handpump broken in Phirangipuram since 3 days",
+            state_id=self.ap["id"],
+            district_id=self.guntur_id,
+            town_village_id=phg_tv["id"],
+        )
+        saved_phg = next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc_no_pin_no_area)
+        self.assertEqual(saved_phg["mandal_id"], m_phirang)
+        self.assertIsNone(saved_phg["area_id"])
+        self.assertEqual(saved_phg["coord_source"], "district_centroid")
+
+        # 3) Mandal isolation: Phirangipuram admin sees inc_no_pin_no_area; Guntur Urban admin does NOT
+        phg_ids = {c["incident_id"] for c in comp_mod.get_complaints(adm_phg)}
+        urb_ids = {c["incident_id"] for c in comp_mod.get_complaints(adm_urb)}
+        self.assertIn(inc_no_pin_no_area, phg_ids)
+        self.assertNotIn(inc_no_pin_no_area, urb_ids)
+        self.assertIn(inc_full, urb_ids)
+        self.assertNotIn(inc_full, phg_ids)
+
+        # 4) A village without a mapped mandal raises ValueError instead of saving NULL mandal_id
+        with db_mod.get_connection() as conn, conn:
+            cur_bad = conn.execute(
+                "INSERT INTO towns_villages (district_id, mandal_id, name, is_active) VALUES (?, NULL, 'Orphan Hamlet', 1)",
+                (self.guntur_id,),
+            )
+            orphan_tv_id = int(cur_bad.lastrowid)
         with self.assertRaises(ValueError):
             comp_mod.submit_complaint(
                 self.cit1,
                 self.water_id,
-                "Village overhead tank valve leaking continuously since 2 days",
-                pincode="521126",
-                area_id=pagolu_area_id,
-                street="",
-                landmark="",
-                require_street_or_landmark=True,
+                "Streetlight pole damaged in Orphan Hamlet for 3 days",
+                state_id=self.ap["id"],
+                district_id=self.guntur_id,
+                town_village_id=orphan_tv_id,
             )
 
-        # Village complaint with NO street but a clear landmark succeeds
-        inc_v = comp_mod.submit_complaint(
-            self.cit1,
+        # 5) Exports (CSV/XLSX/PDF), public lookup, privacy export (JSON/CSV), and detail card hide empty fields cleanly
+        self.assertTrue(len(rep_mod.export_complaints_csv(self.sa)) > 0)
+        self.assertTrue(len(rep_mod.export_complaints_xlsx(self.sa)) > 0)
+        self.assertTrue(len(rep_mod.export_complaints_pdf(self.sa)) > 0)
+        pub_phg = pub_mod.lookup_public_status(inc_no_pin_no_area, "1111", client_key="t5_pub")
+        self.assertEqual(pub_phg["incident_id"], inc_no_pin_no_area)
+
+        exp_json = json.loads(privacy_mod.export_own_data(self.cit1, "json")["content"])
+        self.assertTrue(any(c["incident_id"] == inc_no_pin_no_area for c in exp_json["complaints"]))
+        exp_csv = privacy_mod.export_own_data(self.cit1, "csv")["content"]
+        self.assertIn(inc_no_pin_no_area, exp_csv)
+
+        captured_html: list[str] = []
+        with patch("ui.shared.complaint_views.render_html", side_effect=lambda h: captured_html.append(h)):
+            render_complaint_card(saved_phg)
+        card_html = captured_html[0]
+        self.assertNotIn("DIGIPIN:", card_html)
+        self.assertNotIn("House/Flat:", card_html)
+        self.assertNotIn("Street/Road:", card_html)
+        self.assertNotIn("Landmark:", card_html)
+        self.assertNotIn("None", card_html)
+
+        # Legacy complaint with house_no/street/landmark/digipin still renders them
+        p_krs = loc_mod.lookup_pincode("521126")
+        inc_legacy = comp_mod.submit_complaint(
+            self.cit2,
             self.water_id,
-            "Village overhead tank valve leaking continuously since 2 days",
+            "Legacy house/landmark display preservation check for 2 days",
             pincode="521126",
-            area_id=pagolu_area_id,
+            area_id=p_krs["areas"][0]["area_id"],
             house_no="D.No. 3-11",
-            street="",
             landmark="Beside Gram Panchayat Building",
             digipin=encode_digipin(16.1200, 80.9300, hyphenated=True),
-            require_street_or_landmark=True,
         )
-        saved = next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc_v)
-        self.assertEqual(saved["landmark"], "Beside Gram Panchayat Building")
-        self.assertFalse(saved["digipin_flagged"])
-
-        # DPDP export includes structured address & DIGIPIN
-        exp = json.loads(privacy_mod.export_own_data(self.cit1, "json")["content"])
-        v_rec = next(c for c in exp["complaints"] if c["incident_id"] == inc_v)
-        self.assertEqual(v_rec["house_no"], "D.No. 3-11")
-        self.assertEqual(v_rec["landmark"], "Beside Gram Panchayat Building")
-        self.assertTrue(bool(v_rec["digipin"]))
+        saved_legacy = next(c for c in comp_mod.get_complaints(self.sa) if c["incident_id"] == inc_legacy)
+        captured_legacy: list[str] = []
+        with patch("ui.shared.complaint_views.render_html", side_effect=lambda h: captured_legacy.append(h)):
+            render_complaint_card(saved_legacy)
+        self.assertIn("D.No. 3-11", captured_legacy[0])
+        self.assertIn("Beside Gram Panchayat Building", captured_legacy[0])
 
     def test_06_location_correction_reroutes_district_and_audits(self):
         p_gnt = loc_mod.lookup_pincode("522002")
@@ -427,27 +521,32 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
         self.assertNotIn("digipin", pub_ticket)
 
     def test_09_streamlit_apptest_cascading_selects_and_pincode_autofill(self):
-        at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20)
+        app_file = str(Path(__file__).resolve().parents[1] / "app.py")
+        at = AppTest.from_file(app_file, default_timeout=25)
         at.session_state["user"] = self.cit1
         at.run()
 
-        # Ensure app loaded cleanly for citizen and choose first active department ('Raise Complaint')
         self.assertEqual(len(at.exception), 0)
         raise_btns = [b for b in at.button if b.label == "Raise Complaint"]
         self.assertGreater(len(raise_btns), 0)
         raise_btns[0].click().run()
 
-        # Ensure NO map / folium picker exists anywhere in citizen UI
-        self.assertFalse(any("Latitude" in (ti.label or "") or "Drop Map Pin" in (e.label or "") for e in at.expander for ti in at.text_input))
+        # Verify removed fields are absent and one-line privacy caption is shown
+        sb_keys = [sb.key for sb in at.selectbox]
+        ti_keys = [ti.key for ti in at.text_input]
+        self.assertNotIn("cit_addr_country_0", sb_keys)
+        self.assertNotIn("cit_addr_mandal_0", sb_keys)
+        self.assertNotIn("cit_addr_house_0", ti_keys)
+        self.assertNotIn("cit_addr_street_0", ti_keys)
+        self.assertNotIn("cit_addr_landmark_0", ti_keys)
+        self.assertNotIn("cit_addr_digipin_0", ti_keys)
+        self.assertIn(
+            "Your address is visible only to you and the staff handling your complaint.",
+            [c.value for c in at.caption],
+        )
 
-        # 1) Cascading selects: State -> Guntur District -> Mandal -> Town/Village -> Area auto-fills pincode
-        # Note: Streamlit AppTest selectbox.options / select() operate on formatted labels (and session_state holds underlying IDs)
+        # 1) Cascading selects: District -> Town/Village (no Mandal field!) -> Area auto-fills pincode
         at.selectbox(key="cit_addr_dist_0").select("Guntur").run()
-        mandal_sb = at.selectbox(key="cit_addr_mandal_0")
-        self.assertIn("Guntur Urban", mandal_sb.options)
-        self.assertNotIn("Challapalli", mandal_sb.options)
-        mandal_sb.select("Guntur Urban").run()
-
         tv_sb = at.selectbox(key="cit_addr_tv_0")
         self.assertIn("Arundelpet", tv_sb.options)
         tv_sb.select("Arundelpet").run()
@@ -457,27 +556,64 @@ class TestStructuredAddressAndDigipin(unittest.TestCase):
         area_sb.select(arundel_lbl).run()
         self.assertEqual(at.text_input(key="cit_addr_pin_0").value, "522002")
 
-        # Changing District clears Mandal/Town/Area & Pincode
+        # Summary matches "Area, Village, District, State, Pincode"
+        info_txt = " ".join(i.value for i in at.info)
+        self.assertIn("Arundelpet S.O, Arundelpet, Guntur, Andhra Pradesh, 522002", info_txt)
+
+        # Changing District clears Town/Village, Area & Pincode
         at.selectbox(key="cit_addr_dist_0").select("Krishna").run()
         self.assertEqual(at.text_input(key="cit_addr_pin_0").value, "")
-        self.assertIsNone(at.session_state["cit_addr_mandal_0"])
+        self.assertIsNone(at.session_state["cit_addr_tv_0"])
         self.assertIsNone(at.session_state["cit_addr_area_0"])
 
-        # 2) Entering a different pincode (522002 in Guntur) while Krishna is selected detects conflict & applies Guntur
+        # 2) Entering a disagreeing pincode (522002 in Guntur) while Krishna is selected asks once
         at.text_input(key="cit_addr_pin_0").input("522002").run()
         use_pin_btns = [b for b in at.button if "Use Pincode Location" in b.label]
         self.assertEqual(len(use_pin_btns), 1)
         use_pin_btns[0].click().run()
         self.assertEqual(at.session_state["cit_addr_dist_0"], self.guntur_id)
 
-        # 3) Entering single-area pincode 521126 on a fresh session auto-fills District (Krishna) & preselects Pagolu B.O
-        at2 = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20)
-        at2.session_state["user"] = self.cit1
+        # 3) Submit via AppTest with NO pincode on a village that has NO areas -> derives mandal_id cleanly
+        at_no_pin = AppTest.from_file(app_file, default_timeout=25)
+        at_no_pin.session_state["user"] = self.cit2
+        at_no_pin.run()
+        next(b for b in at_no_pin.button if b.label == "Raise Complaint").click().run()
+        at_no_pin.selectbox(key="cit_addr_dist_0").select("Guntur").run()
+        at_no_pin.selectbox(key="cit_addr_tv_0").select("Phirangipuram Town").run()
+        at_no_pin.text_area(key="citizen_complaint_desc_0").input(
+            "Unique UI submission no pincode and village without areas for 2 days"
+        ).run()
+        at_no_pin.button(key="citizen_submit_btn_0").click().run()
+        self.assertEqual(len(at_no_pin.error), 0, f"Unexpected form error: {[e.value for e in at_no_pin.error]}")
+        self.assertEqual(len(at_no_pin.exception), 0)
+        saved_ui = next(
+            c for c in comp_mod.get_complaints(self.cit2)
+            if "Unique UI submission no pincode" in c["text"]
+        )
+        m_phg = next(m["id"] for m in loc_mod.get_mandals(self.guntur_id) if m["name"] == "Phirangipuram")
+        self.assertEqual(saved_ui["mandal_id"], m_phg)
+        self.assertIsNone(saved_ui["area_id"])
+
+        # 4) Entering single-area pincode 521126 auto-fills State, District (Krishna), Village (Pagolu), & Area (Pagolu B.O)
+        at2 = AppTest.from_file(app_file, default_timeout=25)
+        at2.session_state["user"] = self.cit2
         at2.run()
         next(b for b in at2.button if b.label == "Raise Complaint").click().run()
         at2.text_input(key="cit_addr_pin_0").input("521126").run()
         self.assertEqual(at2.session_state["cit_addr_dist_0"], self.krishna_id)
+        self.assertIsNotNone(at2.session_state["cit_addr_tv_0"])
         self.assertIsNotNone(at2.session_state["cit_addr_area_0"])
+        at2.text_area(key="citizen_complaint_desc_0").input(
+            "Unique UI submission via single-area pincode autofill Pagolu issue"
+        ).run()
+        at2.button(key="citizen_submit_btn_0").click().run()
+        self.assertEqual(len(at2.error), 0, f"Unexpected form error: {[e.value for e in at2.error]}")
+        saved_ui_pin = next(
+            c for c in comp_mod.get_complaints(self.cit2)
+            if "Unique UI submission via single-area pincode" in c["text"]
+        )
+        self.assertIsNotNone(saved_ui_pin["mandal_id"])
+        self.assertEqual(saved_ui_pin["pincode"], "521126")
 
     def test_10_all_roles_render_cleanly_in_apptest(self):
         app_file = str(Path(__file__).resolve().parents[1] / "app.py")

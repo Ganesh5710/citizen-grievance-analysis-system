@@ -275,23 +275,21 @@ def build_formatted_address(
     country_name: str = "",
     digipin: str = "",
 ) -> str:
-    """Build a consistent human-readable address string from structured components."""
+    """Build address summary ('Area, Village, District, State, Pincode' for new forms; preserves legacy prefix if present)."""
     parts: list[str] = []
-    for v in (house_no, street, landmark, area_name, town_village_name, mandal_name, district_name):
+    for v in (
+        house_no,
+        street,
+        landmark,
+        area_name,
+        town_village_name,
+        district_name,
+        state_name,
+        pincode,
+    ):
         s = str(v or "").strip()
         if s and s not in parts:
             parts.append(s)
-    st_s = str(state_name or "").strip()
-    pin_s = str(pincode or "").strip()
-    if st_s and pin_s:
-        parts.append(f"{st_s} - {pin_s}")
-    elif st_s:
-        parts.append(st_s)
-    elif pin_s:
-        parts.append(pin_s)
-    c_s = str(country_name or "").strip()
-    if c_s:
-        parts.append(c_s)
     dp_s = str(digipin or "").strip()
     if dp_s:
         parts.append(f"DIGIPIN: {dp_s}")
@@ -307,14 +305,23 @@ def resolve_location_selection(
     mandal_id: int | None = None,
     town_village_id: int | None = None,
     area_id: int | None = None,
+    house_no: str | None = None,
+    street: str | None = None,
+    landmark: str | None = None,
+    digipin: str | None = None,
 ) -> dict[str, Any]:
     """
-    Strictly validate and resolve citizen location input from pincode and/or cascading
-    country -> state -> district -> (mandal) -> (town/village) -> area selection.
-    Never trusts arbitrary mismatched UI IDs: every child must belong to its parent,
-    and pincode must exist and match area/district. Rejects mismatches with ValueError.
+    Validate and resolve location selection from pincode and/or
+    country -> state -> district -> (mandal derived from town/village) -> area.
+    Accepts empty house_no, street, landmark, and digipin without raising errors.
+    Rejects invalid hierarchies or villages lacking a mapped mandal with ValueError.
     """
+    _ = (house_no, street, landmark, digipin)
     clean_pin = str(pincode or "").strip()
+    def_country = get_default_country()
+    default_cid = int(def_country["id"]) if def_country and def_country.get("id") is not None else 1
+    default_cname = str(def_country["name"]) if def_country and def_country.get("name") else get_default_country_name()
+    eff_input_cid = int(country_id) if country_id is not None else None
     with closing(_db.get_connection()) as conn:
         # 1. Validate Country / State / District / Mandal / TownVillage hierarchy relationships explicitly
         if state_id is not None:
@@ -324,7 +331,7 @@ def resolve_location_selection(
             ).fetchone()
             if st_row is None:
                 raise ValueError("Selected state does not exist or is inactive.")
-            if country_id is not None and st_row["country_id"] is not None and int(st_row["country_id"]) != int(country_id):
+            if eff_input_cid is not None and st_row["country_id"] is not None and int(st_row["country_id"]) != eff_input_cid:
                 raise ValueError("Selected state does not belong to the chosen country.")
 
         d_row = None
@@ -345,7 +352,7 @@ def resolve_location_selection(
                 raise ValueError("Selected district does not exist or is inactive.")
             if state_id is not None and int(d_row["state_id"]) != int(state_id):
                 raise ValueError("Selected district does not belong to the chosen state.")
-            if country_id is not None and d_row["country_id"] is not None and int(d_row["country_id"]) != int(country_id):
+            if eff_input_cid is not None and d_row["country_id"] is not None and int(d_row["country_id"]) != eff_input_cid:
                 raise ValueError("Selected district does not belong to the chosen country.")
 
         m_row = None
@@ -371,6 +378,10 @@ def resolve_location_selection(
                 raise ValueError("Selected town/village does not belong to the chosen district.")
             if mandal_id is not None and tv_row["mandal_id"] is not None and int(tv_row["mandal_id"]) != int(mandal_id):
                 raise ValueError("Selected town/village does not belong to the chosen mandal.")
+            if mandal_id is None and tv_row["mandal_id"] is None:
+                raise ValueError(
+                    "The selected town/village does not have a mapped mandal and cannot be saved."
+                )
 
         a_row = None
         if area_id is not None:
@@ -459,12 +470,22 @@ def resolve_location_selection(
 
             eff_tv_id = town_village_id if town_village_id is not None else chosen_area.get("town_village_id")
             eff_tv_name = tv_row["name"] if tv_row else (chosen_area.get("town_village_name") or "")
-            eff_m_id = mandal_id if mandal_id is not None else chosen_area.get("mandal_id")
-            eff_m_name = m_row["name"] if m_row else (chosen_area.get("mandal_name") or "")
+            eff_m_id = mandal_id if mandal_id is not None else (
+                int(tv_row["mandal_id"])
+                if (tv_row and tv_row["mandal_id"] is not None)
+                else chosen_area.get("mandal_id")
+            )
+            eff_m_name = m_row["name"] if m_row else ""
+            if not eff_m_name and eff_m_id is not None:
+                if chosen_area.get("mandal_id") is not None and int(chosen_area["mandal_id"]) == int(eff_m_id):
+                    eff_m_name = chosen_area.get("mandal_name") or ""
+                else:
+                    mr = conn.execute("SELECT name FROM mandals WHERE id = ?", (int(eff_m_id),)).fetchone()
+                    eff_m_name = mr["name"] if mr else ""
 
             return {
-                "country_id": pin_info["country_id"],
-                "country_name": pin_info["country_name"],
+                "country_id": pin_info["country_id"] or default_cid,
+                "country_name": pin_info["country_name"] or default_cname,
                 "state_id": pin_info["state_id"],
                 "state_name": pin_info["state_name"],
                 "district_id": pin_info["district_id"],
@@ -492,7 +513,11 @@ def resolve_location_selection(
                     eff_lon = a_row["d_lon"]
                     coord_source = "district_centroid"
 
-            eff_m_id = mandal_id if mandal_id is not None else a_row["mandal_id"]
+            eff_m_id = mandal_id if mandal_id is not None else (
+                int(tv_row["mandal_id"])
+                if (tv_row and tv_row["mandal_id"] is not None)
+                else a_row["mandal_id"]
+            )
             eff_tv_id = town_village_id if town_village_id is not None else a_row["town_village_id"]
             eff_m_name = m_row["name"] if m_row else ""
             if not eff_m_name and eff_m_id is not None:
@@ -504,8 +529,8 @@ def resolve_location_selection(
                 eff_tv_name = tr["name"] if tr else ""
 
             return {
-                "country_id": a_row["country_id"],
-                "country_name": a_row["country_name"],
+                "country_id": a_row["country_id"] or default_cid,
+                "country_name": a_row["country_name"] or default_cname,
                 "state_id": a_row["state_id"],
                 "state_name": a_row["state_name"],
                 "district_id": a_row["district_id"],
@@ -523,36 +548,38 @@ def resolve_location_selection(
             }
 
         if d_row is not None:
-            samp_pin = conn.execute(
-                "SELECT p.pincode FROM pincodes p WHERE p.district_id = ? ORDER BY p.id LIMIT 1",
-                (d_row["id"],),
-            ).fetchone()
             eff_lat = d_row["latitude"]
             eff_lon = d_row["longitude"]
             coord_source = "district_centroid" if (eff_lat is not None and eff_lon is not None) else "none"
+            eff_m_id = mandal_id if mandal_id is not None else (
+                int(tv_row["mandal_id"]) if (tv_row and tv_row["mandal_id"] is not None) else None
+            )
+            eff_m_name = m_row["name"] if m_row else ""
+            if not eff_m_name and eff_m_id is not None:
+                mr = conn.execute("SELECT name FROM mandals WHERE id = ?", (int(eff_m_id),)).fetchone()
+                eff_m_name = mr["name"] if mr else ""
             return {
-                "country_id": d_row["country_id"] or 1,
-                "country_name": d_row["country_name"],
+                "country_id": d_row["country_id"] or default_cid,
+                "country_name": d_row["country_name"] or default_cname,
                 "state_id": d_row["state_id"],
                 "state_name": d_row["state_name"],
                 "district_id": d_row["id"],
                 "district_name": d_row["name"],
-                "mandal_id": mandal_id,
-                "mandal_name": m_row["name"] if m_row else "",
+                "mandal_id": eff_m_id,
+                "mandal_name": eff_m_name,
                 "town_village_id": town_village_id,
                 "town_village_name": tv_row["name"] if tv_row else "",
                 "area_id": None,
                 "area_name": "",
-                "pincode": (tv_row["pincode"] if tv_row and tv_row["pincode"] else None)
-                or (samp_pin["pincode"] if samp_pin else ""),
+                "pincode": (tv_row["pincode"] if tv_row and tv_row["pincode"] else ""),
                 "latitude": eff_lat,
                 "longitude": eff_lon,
                 "coord_source": coord_source,
             }
 
     return {
-        "country_id": country_id,
-        "country_name": "",
+        "country_id": eff_input_cid if eff_input_cid is not None else default_cid,
+        "country_name": default_cname if eff_input_cid is None else "",
         "state_id": state_id,
         "state_name": "",
         "district_id": None,

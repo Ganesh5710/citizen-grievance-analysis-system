@@ -12,14 +12,19 @@ from core.images import (
     prepare_images,
     save_prepared_images_in_conn,
 )
-from core.locations import build_formatted_address, resolve_location_selection
+from core.locations import (
+    build_formatted_address,
+    get_areas,
+    get_default_country,
+    lookup_pincode,
+    resolve_location_selection,
+)
 from core.moderation import assess_submission_safety
 from core.permissions import require
 from core.security import sanitize_text
 from core.sla import compute_due_at
 from core.utils import format_utc as _fmt_dt, utc_now as _utc_now
 from core.wards import find_nearest_ward
-from geo.digipin import check_digipin_against_location
 from ml.classifier import predict_complaint
 from nlp.duration import looks_like_unparsed_duration
 
@@ -45,13 +50,14 @@ def submit_complaint(
     landmark: str = "",
     digipin: str = "",
     require_street_or_landmark: bool = False,
+    require_village: bool = False,
 ) -> str:
     """
     Requires 'submit_complaint' permission (only 'user' role).
-    Validates full country -> state -> district -> (mandal) -> (town/village) -> area -> pincode
-    chain, structured address lines (house_no, street, landmark), optional DIGIPIN consistency flag,
-    and routes to 'Awaiting Assignment' for District Admin.
+    Validates district, town/village (deriving mandal_id), optional pincode, and area when available,
+    then routes the complaint to 'Awaiting Assignment'.
     """
+    _ = require_street_or_landmark
     require(actor, "submit_complaint")
 
     if not isinstance(department_id, int) or isinstance(department_id, bool):
@@ -69,11 +75,6 @@ def submit_complaint(
     if not clean_street and not clean_landmark and clean_location:
         clean_landmark = clean_location
 
-    if require_street_or_landmark and not clean_street and not clean_landmark:
-        raise ValueError(
-            "Landmark or locality description is required when no Street / Road is given."
-        )
-
     has_loc_hierarchy = any(
         x is not None and str(x).strip() != ""
         for x in (pincode, country_id, district_id, mandal_id, town_village_id, area_id)
@@ -81,16 +82,25 @@ def submit_complaint(
     if not has_loc_hierarchy and len(clean_location) < 2 and not clean_street and not clean_landmark:
         raise ValueError("Location / Landmark is required (at least 2 characters).")
 
+    eff_country_id = country_id
+    if eff_country_id is None:
+        def_c = get_default_country()
+        eff_country_id = int(def_c["id"]) if def_c and def_c.get("id") is not None else 1
+
     resolved_loc = resolve_location_selection(
         pincode=pincode,
-        country_id=country_id,
+        country_id=eff_country_id,
         state_id=state_id,
         district_id=district_id,
         mandal_id=mandal_id,
         town_village_id=town_village_id,
         area_id=area_id,
+        house_no=clean_house,
+        street=clean_street,
+        landmark=clean_landmark,
+        digipin=digipin,
     )
-    res_country_id = resolved_loc["country_id"] or 1
+    res_country_id = resolved_loc["country_id"] or eff_country_id or 1
     res_state_id = resolved_loc["state_id"]
     res_dist_id = resolved_loc["district_id"]
     res_mandal_id = resolved_loc["mandal_id"]
@@ -102,25 +112,30 @@ def submit_complaint(
         raise ValueError(
             "A valid district and location (via 6-digit pincode or structured address hierarchy) are required."
         )
+    if require_village and res_tv_id is None:
+        raise ValueError("Please select a Town / Village.")
+    if res_tv_id is not None and res_mandal_id is None:
+        raise ValueError("The selected Town / Village has no mapped mandal and cannot be saved.")
 
-    # DIGIPIN check (optional & non-blocking; flags invalid/faraway codes for staff review)
-    dp_info = check_digipin_against_location(
-        digipin,
-        resolved_loc.get("latitude"),
-        resolved_loc.get("longitude"),
-    )
-    stored_digipin = dp_info.get("formatted") or dp_info.get("normalized") or ""
-    dp_lat = dp_info.get("latitude")
-    dp_lon = dp_info.get("longitude")
-    dp_flagged = 1 if dp_info.get("flagged") else 0
+    if town_village_id is not None and area_id is None:
+        pin_clean = str(pincode or "").strip()
+        avail_areas = (
+            (lookup_pincode(pin_clean) or {}).get("areas", [])
+            if pin_clean
+            else get_areas(res_dist_id, mandal_id=res_mandal_id, town_village_id=res_tv_id, active_only=True)
+        )
+        if avail_areas:
+            raise ValueError("Please select an Area / Locality for the selected location.")
 
-    # Coordinate preference order: DIGIPIN decode -> explicit/legacy lat/lon -> area/district centroid
-    if dp_lat is not None and dp_lon is not None:
-        eff_lat: float | None = float(dp_lat)
-        eff_lon: float | None = float(dp_lon)
-    elif latitude is not None and longitude is not None:
-        eff_lat = float(latitude)
-        eff_lon = float(longitude)
+    stored_digipin = sanitize_text(digipin or "", max_length=20, field_name="DIGIPIN") if str(digipin or "").strip() else ""
+    dp_lat: float | None = None
+    dp_lon: float | None = None
+    dp_flagged = 0
+
+    # Coordinate preference order: explicit legacy lat/lon -> area centroid -> district centroid
+    if latitude is not None and longitude is not None:
+        eff_lat: float | None = float(latitude)
+        eff_lon: float | None = float(longitude)
     else:
         eff_lat = resolved_loc.get("latitude")
         eff_lon = resolved_loc.get("longitude")
