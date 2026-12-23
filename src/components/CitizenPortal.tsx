@@ -59,7 +59,8 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
   // Duplicate check modal/panel
   const [dupMatches, setDupMatches] = useState<
     Array<{
-      id: number;
+      complaint_id: number;
+      id?: number;
       incident_id: string;
       text: string;
       status: string;
@@ -257,7 +258,8 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
     try {
       const sim = await apiFetch<{
         matches: Array<{
-          id: number;
+          complaint_id: number;
+          id?: number;
           incident_id: string;
           text: string;
           status: string;
@@ -500,9 +502,11 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
                     (detector: {dupMethod}). Support an existing issue (+1) or
                     submit anyway:
                   </div>
-                  {dupMatches.slice(0, 5).map((m) => (
+                  {dupMatches.slice(0, 5).map((m) => {
+                    const targetCid = m.complaint_id ?? m.id;
+                    return (
                     <div
-                      key={m.id}
+                      key={targetCid}
                       className="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--cgs-surface)] p-2.5 text-xs"
                     >
                       <div>
@@ -512,7 +516,7 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/complaints/${m.id}/support`, {
+                          await apiFetch(`/api/complaints/${targetCid}/support`, {
                             method: "POST",
                           });
                           setDupMatches([]);
@@ -527,7 +531,8 @@ export function CitizenPortal({ user, onUserUpdated }: Props) {
                         Support (+1)
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                   <button
                     type="button"
                     onClick={() => void actuallySubmit()}

@@ -4,7 +4,13 @@ Authentication, registration, Email OTP, password reset, invite redemption, and 
 
 from __future__ import annotations
 
+import base64
+from contextlib import closing
+import hashlib
+import hmac
+import json
 import secrets
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -34,15 +40,64 @@ from core.auth import (
     update_own_preferences,
     verify_email_otp,
 )
+from core.auth.helpers import _USER_SELECT, _hydrate_user_in_conn
+from core.config import get_secret_or_env
 import core.database as _db
-from core.moderation import generate_captcha_challenge, is_captcha_enabled, verify_captcha_answer
-from core.security import hash_password, verify_password
+from core.moderation import generate_captcha_challenge, is_captcha_enabled
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-# Short-lived in-memory challenge store for optional arithmetic CAPTCHA & pending staff OTP tokens
-_CAPTCHA_SALT = secrets.token_hex(16)
-_PENDING_STAFF_LOGINS: dict[str, dict[str, Any]] = {}
+
+def _get_signing_key() -> bytes:
+    """Return a cross-worker HMAC signing key from config/secrets or persisted DB row."""
+    configured = get_secret_or_env("CGS_AUTH_SECRET", "").strip()
+    if configured:
+        return hashlib.sha256(configured.encode("utf-8")).digest()
+    with closing(_db.get_connection()) as conn, conn:
+        row = conn.execute(
+            "SELECT window_start FROM password_reset_rate_limits WHERE identifier = '__cgs_hmac_secret__'"
+        ).fetchone()
+        if row is not None and row["window_start"]:
+            return hashlib.sha256(str(row["window_start"]).encode("utf-8")).digest()
+        secret_val = secrets.token_hex(32)
+        conn.execute(
+            """
+            INSERT INTO password_reset_rate_limits (identifier, attempt_count, window_start)
+            VALUES ('__cgs_hmac_secret__', 0, ?)
+            ON CONFLICT(identifier) DO NOTHING
+            """,
+            (secret_val,),
+        )
+        row2 = conn.execute(
+            "SELECT window_start FROM password_reset_rate_limits WHERE identifier = '__cgs_hmac_secret__'"
+        ).fetchone()
+        final_val = str(row2["window_start"]) if row2 is not None else secret_val
+        return hashlib.sha256(final_val.encode("utf-8")).digest()
+
+
+def _sign_token_payload(payload: dict[str, Any], *, ttl_seconds: int = 600) -> str:
+    data = {**payload, "exp": int(time.time()) + int(ttl_seconds)}
+    raw_b = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw_b).decode("ascii").rstrip("=")
+    sig = hmac.new(_get_signing_key(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_signed_token(token: str | None) -> dict[str, Any] | None:
+    if not isinstance(token, str) or "." not in token:
+        return None
+    b64, sig = token.strip().split(".", 1)
+    expected = hmac.new(_get_signing_key(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(data, dict) or int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
 
 
 class LoginRequest(BaseModel):
@@ -113,8 +168,8 @@ def auth_captcha() -> dict[str, Any]:
     if not is_captcha_enabled():
         return {"enabled": False, "question": None, "token": None}
     q_str, answer = generate_captcha_challenge()
-    digest, salt = hash_password(f"{_CAPTCHA_SALT}:{answer}")
-    return {"enabled": True, "question": q_str, "token": f"{salt}.{digest}"}
+    token = _sign_token_payload({"kind": "captcha", "ans": str(answer)}, ttl_seconds=600)
+    return {"enabled": True, "question": q_str, "token": token}
 
 
 @router.post("/login")
@@ -135,16 +190,15 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
                 detail="Staff email OTP verification is required, but no official email is configured on this account.",
             )
         otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
-        challenge_token = secrets.token_urlsafe(24)
-        _PENDING_STAFF_LOGINS[challenge_token] = {
-            "user": sanitize_user(user),
-            "email": user["email"],
-            "role": user["role"],
-            "device_id": dev_id,
-        }
-        # Bound cache size
-        if len(_PENDING_STAFF_LOGINS) > 500:
-            _PENDING_STAFF_LOGINS.pop(next(iter(_PENDING_STAFF_LOGINS)), None)
+        challenge_token = _sign_token_payload(
+            {
+                "kind": "staff_otp",
+                "uid": int(user["id"]),
+                "email": user["email"],
+                "device_id": dev_id,
+            },
+            ttl_seconds=600,
+        )
         return {
             "requires_otp": True,
             "challenge_token": challenge_token,
@@ -166,13 +220,17 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
 
 @router.post("/login/verify-otp")
 def auth_verify_staff_otp(payload: StaffOtpVerifyRequest, request: Request, response: Response) -> dict[str, Any]:
-    pending = _PENDING_STAFF_LOGINS.get(payload.challenge_token)
-    if not pending:
+    pending = _verify_signed_token(payload.challenge_token)
+    if not pending or pending.get("kind") != "staff_otp":
         raise HTTPException(status_code=400, detail="Login OTP session expired. Please sign in again.")
-    verify_email_otp(pending["email"], "login_staff", payload.otp_code.strip())
-    _PENDING_STAFF_LOGINS.pop(payload.challenge_token, None)
-    authed_user = dict(pending["user"])
-    authed_user["email_verified"] = True
+    res = verify_email_otp(pending["email"], "login_staff", payload.otp_code.strip())
+    if res.get("user_id") is not None and int(res["user_id"]) != int(pending["uid"]):
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+    with closing(_db.get_connection()) as conn:
+        row = conn.execute(_USER_SELECT + " WHERE u.id = ? AND u.is_active = 1", (int(pending["uid"]),)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="Account deactivated")
+        authed_user = sanitize_user(_hydrate_user_in_conn(conn, row)) or {}
     client_ip = request.client.host if request.client else ""
     tok = create_persistent_session(
         authed_user["id"],
@@ -196,13 +254,11 @@ def auth_logout(request: Request, response: Response) -> dict[str, bool]:
 def auth_register(payload: RegisterRequest) -> dict[str, Any]:
     ensure_locations_bootstrapped()
     if is_captcha_enabled():
-        if not payload.captcha_token or "." not in payload.captcha_token:
-            raise ValueError("Security arithmetic check is required.")
-        salt, digest = payload.captcha_token.split(".", 1)
+        cap_data = _verify_signed_token(payload.captcha_token)
+        if not cap_data or cap_data.get("kind") != "captcha":
+            raise ValueError("Security arithmetic check is required or expired.")
         ans_clean = (payload.captcha_answer or "").strip()
-        if not ans_clean or not verify_captcha_answer(0, ans_clean if ans_clean.lstrip("-").isdigit() else None):
-            pass
-        if not verify_password(f"{_CAPTCHA_SALT}:{ans_clean}", digest, salt):
+        if not ans_clean or not hmac.compare_digest(ans_clean, str(cap_data.get("ans", ""))):
             raise ValueError("Security arithmetic answer is incorrect. Please try again.")
 
     user = register(

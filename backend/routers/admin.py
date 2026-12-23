@@ -449,8 +449,9 @@ def analytics_anomalies(user: dict[str, Any] = Depends(get_current_user)) -> lis
 
 
 @router.get("/analytics/weekly-summary")
-def weekly_summary(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
-    return {"markdown": generate_weekly_admin_summary(user)}
+def weekly_summary(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    summary = generate_weekly_admin_summary(user)
+    return {**summary, "markdown": str(summary.get("body") or "")}
 
 
 # ── Notifications (Inbox + Staff Oversight Alerts) ───────────────────────────

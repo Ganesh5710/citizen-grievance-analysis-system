@@ -401,7 +401,13 @@ def export_pdf(
 
 @router.post("/merge")
 def merge_group(payload: MergeRequest, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    return merge_complaints(user, payload.primary_id, payload.duplicate_ids, reason=payload.reason)
+    dup_ids = [int(d) for d in (payload.duplicate_ids or []) if int(d) != int(payload.primary_id)]
+    if not dup_ids:
+        raise ValueError("Provide at least one distinct duplicate complaint ID to merge.")
+    summary: dict[str, Any] = {}
+    for dup_id in dup_ids:
+        summary = merge_complaints(user, payload.primary_id, dup_id, reason=payload.reason)
+    return summary
 
 
 @router.get("/{complaint_id}")
@@ -424,10 +430,15 @@ def complaint_detail(
             notes = []
 
     lime_terms: list[dict[str, Any]] = []
-    top_terms: list[Any] = []
-    try:
-        top_terms = json.loads(detail.get("ml_top_terms") or "[]")
-    except Exception:
+    raw_terms = detail.get("ml_top_terms")
+    if isinstance(raw_terms, list):
+        top_terms: list[Any] = raw_terms
+    elif isinstance(raw_terms, str) and raw_terms.strip():
+        try:
+            top_terms = json.loads(raw_terms)
+        except Exception:
+            top_terms = []
+    else:
         top_terms = []
     if include_explain and detail.get("text"):
         try:
@@ -501,6 +512,7 @@ def suggested_employees(complaint_id: int, user: dict[str, Any] = Depends(get_cu
     detail = get_complaint_detail(user, complaint_id)
     ranked = suggest_employees_ranked(user, complaint_id)
     pool = get_department_employees(
+        user,
         detail["department_id"],
         district_id=detail.get("district_id"),
         mandal_id=detail.get("mandal_id"),
@@ -615,7 +627,13 @@ def feedback_route(
     payload: FeedbackRequest,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    submit_feedback(user, complaint_id, payload.rating, payload.comment, reopen=payload.reopen)
+    submit_feedback(
+        user,
+        complaint_id,
+        accepted=(not payload.reopen),
+        rating=payload.rating,
+        comment=payload.comment,
+    )
     return {"complaint": get_complaint_detail(user, complaint_id)}
 
 

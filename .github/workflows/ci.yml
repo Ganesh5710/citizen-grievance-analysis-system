@@ -36,6 +36,27 @@ jobs:
           CGS_SUBMISSION_COOLDOWN_SECONDS: "0"
         run: python -m unittest discover -s tests -v
 
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Next.js production build
+        run: npm run build
+
   postgres-parity-smoke:
     runs-on: ubuntu-latest
     services:

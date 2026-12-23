@@ -71,6 +71,8 @@ export function StaffPortal({ user }: Props) {
       reason: string;
       status: string;
       current_department_name: string;
+      ml_suggested_department?: string | null;
+      ml_confidence?: number | null;
       suggested_department_name?: string;
       confidence?: number;
       complaint_text: string;
@@ -148,7 +150,7 @@ export function StaffPortal({ user }: Props) {
   const [perfData, setPerfData] = useState<Record<string, unknown> | null>(null);
   const [forecastData, setForecastData] = useState<{
     history: Array<{ week_start: string; volume: number }>;
-    forecast: Array<{ week_start: string; predicted: number }>;
+    forecast: Array<{ week_start: string; predicted_volume: number; predicted?: number }>;
   } | null>(null);
   const [anomalies, setAnomalies] = useState<Array<Record<string, unknown>>>(
     [],
@@ -653,7 +655,10 @@ export function StaffPortal({ user }: Props) {
             <p className="text-xs cgs-muted">No pending review items.</p>
           ) : (
             <div className="space-y-3">
-              {reviewItems.map((r) => (
+              {reviewItems.map((r) => {
+                const mlDept = r.ml_suggested_department ?? r.suggested_department_name;
+                const mlConf = r.ml_confidence ?? r.confidence ?? 0;
+                return (
                 <div
                   key={r.id}
                   className="rounded-lg border border-[var(--cgs-border)] p-3 text-xs space-y-2"
@@ -665,8 +670,8 @@ export function StaffPortal({ user }: Props) {
                     </span>
                     <span className="cgs-muted">
                       Current: {r.current_department_name}
-                      {r.suggested_department_name
-                        ? ` | ML: ${r.suggested_department_name} (${Math.round(Number(r.confidence || 0) * 100)}%)`
+                      {mlDept
+                        ? ` | ML: ${mlDept} (${Math.round(Number(mlConf) * 100)}%)`
                         : ""}
                     </span>
                   </div>
@@ -689,7 +694,7 @@ export function StaffPortal({ user }: Props) {
                       >
                         Keep Citizen Dept
                       </button>
-                      {r.suggested_department_name && (
+                      {mlDept && (
                         <button
                           type="button"
                           onClick={async () => {
@@ -707,7 +712,7 @@ export function StaffPortal({ user }: Props) {
                           }}
                           className="rounded bg-blue-600 px-2.5 py-1 text-white"
                         >
-                          Accept ML ({r.suggested_department_name})
+                          Accept ML ({mlDept})
                         </button>
                       )}
                       <button
@@ -716,20 +721,21 @@ export function StaffPortal({ user }: Props) {
                           await apiFetch(`/api/admin/review-queue/${r.id}/resolve`, {
                             method: "POST",
                             body: JSON.stringify({
-                              action: "Mark Spam",
-                              note: "Marked spam in review queue",
+                              action: "Confirmed Spam",
+                              note: "Confirmed spam in review queue",
                             }),
                           });
                           void loadTabData();
                         }}
                         className="rounded bg-rose-600 px-2.5 py-1 text-white"
                       >
-                        Mark Spam
+                        Confirm Spam
                       </button>
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1365,7 +1371,7 @@ export function StaffPortal({ user }: Props) {
                         className="flex items-center justify-between border-b border-[var(--cgs-border)]/40 py-1 text-blue-600 dark:text-blue-400"
                       >
                         <span>{f.week_start}</span>
-                        <strong>{f.predicted}</strong>
+                        <strong>{f.predicted_volume ?? f.predicted}</strong>
                       </div>
                     ))}
                   </div>

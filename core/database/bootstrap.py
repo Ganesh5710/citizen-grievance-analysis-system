@@ -328,7 +328,7 @@ def reset_all_login_locks() -> int:
         conn.execute("DELETE FROM login_attempts")
         conn.execute("DELETE FROM email_otps")
         conn.execute("DELETE FROM password_reset_codes")
-        conn.execute("DELETE FROM password_reset_rate_limits")
+        conn.execute("DELETE FROM password_reset_rate_limits WHERE identifier != '__cgs_hmac_secret__'")
         conn.execute(
             "UPDATE users SET failed_login_attempts = 0, locked_until = NULL "
             "WHERE failed_login_attempts != 0 OR locked_until IS NOT NULL"
