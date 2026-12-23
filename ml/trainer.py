@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import joblib
-import matplotlib
 import numpy as np
 import pandas as pd
 import sklearn
@@ -37,12 +36,25 @@ from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.svm import LinearSVC
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
 from core.config import PROJECT_ROOT, get_env_str
 from core.logging_setup import get_logger
 from ml.features import DurationNumericFeatures, clean_text
+
+
+def _get_plt():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def _to_rel_posix(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 logger = get_logger("ml.trainer")
 
@@ -415,6 +427,7 @@ def _save_confusion_matrix_png(
     title: str,
     out_path: Path,
 ) -> None:
+    plt = _get_plt()
     arr = np.array(cm, dtype=float)
     fig, ax = plt.subplots(figsize=(7.5, 6))
     im = ax.imshow(arr, interpolation="nearest", cmap="Blues")
@@ -449,6 +462,7 @@ def _save_comparison_chart_png(
     prio_results: list[dict[str, Any]],
     out_path: Path,
 ) -> None:
+    plt = _get_plt()
     models = [r["model"] for r in dept_results]
     dept_f1 = [r["test_macro_f1"] for r in dept_results]
     prio_map = {r["model"]: r["test_macro_f1"] for r in prio_results}
@@ -580,8 +594,8 @@ def train_and_evaluate(
             "top_confusions": prio_eval["top_confusions"],
             "sample_errors": prio_eval["sample_errors"],
         },
-        "artifact_path": str(artifact_path),
-        "metadata_path": str(metadata_path),
+        "artifact_path": _to_rel_posix(artifact_path),
+        "metadata_path": _to_rel_posix(metadata_path),
     }
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -592,9 +606,9 @@ def train_and_evaluate(
             json.dumps(
                 {
                     "version": version,
-                    "artifact_path": str(artifact_path),
-                    "metadata_path": str(metadata_path),
-                    "activated_at": ts.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    "artifact_path": _to_rel_posix(artifact_path),
+                    "metadata_path": _to_rel_posix(metadata_path),
+                    "activated_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 },
                 indent=2,
             ),

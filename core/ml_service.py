@@ -319,6 +319,22 @@ def resolve_review_item(
         )
 
 
+def _rel_model_path(raw: str | Path, fallback: Path | None = None) -> str:
+    """Return a project-relative POSIX path when inside PROJECT_ROOT, else normalized string."""
+    val = str(raw or "").strip()
+    if not val and fallback is not None:
+        val = str(fallback)
+    norm = val.replace("\\", "/")
+    p = Path(norm)
+    try:
+        return p.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+    except Exception:
+        # Handle stored Windows path from another checkout ending in ml/models/...
+        if "/ml/models/" in norm:
+            return "ml/models/" + norm.split("/ml/models/", 1)[1]
+        return norm
+
+
 def sync_ml_models_registry() -> None:
     """Sync versioned metadata JSON files on disk into the ml_models table."""
     models_dir = Path(get_env_str("ML_MODELS_DIR", str(PROJECT_ROOT / "ml" / "models")))
@@ -347,6 +363,9 @@ def sync_ml_models_registry() -> None:
             dept_metrics = dept_info.get("best_metrics", {})
             prio_metrics = prio_info.get("best_metrics", {})
             is_act = 1 if active_version and version == active_version else 0
+            default_art = meta_file.with_suffix(".joblib")
+            rel_art = _rel_model_path(str(meta.get("artifact_path", "")), default_art)
+            rel_meta = _rel_model_path(str(meta.get("metadata_path", "")), meta_file)
             conn.execute(
                 """
                 INSERT INTO ml_models
@@ -366,8 +385,8 @@ def sync_ml_models_registry() -> None:
                 """,
                 (
                     version,
-                    str(meta.get("artifact_path", "")),
-                    str(meta.get("metadata_path", str(meta_file))),
+                    rel_art,
+                    rel_meta,
                     str(dept_info.get("best_model", "")),
                     dept_metrics.get("test_macro_f1"),
                     str(prio_info.get("best_model", "")),
@@ -449,9 +468,12 @@ def activate_ml_model(actor: dict | None, version: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM ml_models WHERE version = ?", (version,)).fetchone()
         if row is None:
             raise ValueError(f"Model version '{version}' not found.")
-        art_path = Path(row["artifact_path"])
+        raw_art = str(row["artifact_path"]).replace("\\", "/")
+        art_path = Path(raw_art)
         if not art_path.is_absolute():
-            art_path = PROJECT_ROOT / art_path
+            art_path = PROJECT_ROOT / raw_art
+        if not art_path.exists():
+            art_path = models_dir / Path(raw_art).name
         if not art_path.exists():
             raise FileNotFoundError(f"Artifact file missing on disk: {art_path}")
 
@@ -463,12 +485,14 @@ def activate_ml_model(actor: dict | None, version: str) -> dict[str, Any]:
 
     pointer = models_dir / "active_model.json"
     pointer.parent.mkdir(parents=True, exist_ok=True)
+    rel_art = _rel_model_path(art_path)
+    rel_meta = _rel_model_path(str(row["metadata_path"]), art_path.with_suffix(".json"))
     pointer.write_text(
         json.dumps(
             {
                 "version": version,
-                "artifact_path": str(row["artifact_path"]),
-                "metadata_path": str(row["metadata_path"]),
+                "artifact_path": rel_art,
+                "metadata_path": rel_meta,
                 "activated_at": f"{now} UTC",
                 "activated_by": actor["username"],
             },

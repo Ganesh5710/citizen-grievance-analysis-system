@@ -12,12 +12,6 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
-import matplotlib
-
-matplotlib.use("Agg")
-from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-import matplotlib.pyplot as plt  # noqa: E402
-
 from core.complaints import get_complaints
 import core.database as _db
 from core.permissions import require
@@ -261,6 +255,12 @@ def export_complaints_pdf(
     status: str | None = None,
 ) -> bytes:
     """Render a multi-page landscape tabular PDF summary report using matplotlib PdfPages."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.backends.backend_pdf import PdfPages
+    import matplotlib.pyplot as plt
+
     rows = fetch_filtered_complaints_for_report(
         actor,
         start_date=start_date,

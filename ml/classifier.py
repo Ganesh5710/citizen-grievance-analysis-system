@@ -84,11 +84,16 @@ class HybridMLClassifier(BaseComplaintClassifier):
         if pointer.exists():
             try:
                 data = json.loads(pointer.read_text(encoding="utf-8"))
-                art = Path(data.get("artifact_path", ""))
-                if not art.is_absolute():
-                    art = PROJECT_ROOT / art
-                if art.exists():
-                    return str(data.get("version")), art
+                raw = str(data.get("artifact_path", "")).strip()
+                if raw:
+                    norm = raw.replace("\\", "/")
+                    art = Path(norm)
+                    if not art.is_absolute():
+                        art = PROJECT_ROOT / norm
+                    if not art.exists():
+                        art = self.models_dir / Path(norm).name
+                    if art.exists():
+                        return str(data.get("version")), art
             except Exception as exc:
                 logger.warning("Failed reading active_model.json: %s", exc)
         return None, None

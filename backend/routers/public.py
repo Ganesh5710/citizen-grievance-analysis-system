@@ -24,9 +24,12 @@ router = APIRouter(prefix="/api", tags=["public"])
 
 
 @router.get("/health")
-def health_check() -> dict[str, Any]:
+def health_check(response: Response) -> dict[str, Any]:
     ensure_locations_bootstrapped()
-    return get_health_status()
+    status = get_health_status()
+    if status.get("status") != "ok":
+        response.status_code = 503
+    return status
 
 
 @router.get("/public/departments")

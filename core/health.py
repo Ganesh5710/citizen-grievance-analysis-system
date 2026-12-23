@@ -5,20 +5,34 @@ System health-check helper for uptime monitoring, Docker HEALTHCHECK, and ?healt
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
 import os
 from pathlib import Path
 from typing import Any
 
-from core.config import PROJECT_ROOT
+from core.config import PROJECT_ROOT, get_secret_or_env
 import core.database as _db
+from core.utils import utc_now_str
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Verify directory writability without breaking when permissions are read-only."""
+    if not os.access(path, os.W_OK):
+        return False
+    probe = path / f".write_probe_{os.getpid()}"
+    try:
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
 
 
 def get_health_status() -> dict[str, Any]:
     """Verify database connectivity, active ML model presence, and upload directory writability."""
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    now_str = utc_now_str()
     checks: dict[str, Any] = {}
     overall_ok = True
+    has_error = False
 
     # 1. Database connectivity + table check
     try:
@@ -34,12 +48,35 @@ def get_health_status() -> dict[str, Any]:
         }
     except Exception as exc:
         overall_ok = False
+        has_error = True
         checks["database"] = {"status": "error", "detail": str(exc)}
 
-    # 2. ML model artifact availability
-    active_meta = PROJECT_ROOT / "ml" / "models" / "active.json"
+    # 2. ML model artifact availability (active_model.json)
+    models_dir = Path(get_secret_or_env("ML_MODELS_DIR", str(PROJECT_ROOT / "ml" / "models")))
+    active_meta = models_dir / "active_model.json"
     if active_meta.exists():
-        checks["ml_model"] = {"status": "ok", "mode": "trained_active"}
+        try:
+            from ml.classifier import HybridMLClassifier
+
+            clf = HybridMLClassifier(models_dir)
+            if clf._bundle is not None:
+                checks["ml_model"] = {
+                    "status": "ok",
+                    "mode": "trained_active",
+                    "version": clf._loaded_version,
+                }
+            else:
+                checks["ml_model"] = {
+                    "status": "degraded_fallback",
+                    "mode": "rule_based_fallback",
+                    "detail": "active_model.json present but artifact failed to load",
+                }
+        except Exception as exc:
+            checks["ml_model"] = {
+                "status": "degraded_fallback",
+                "mode": "rule_based_fallback",
+                "detail": str(exc),
+            }
     else:
         checks["ml_model"] = {"status": "degraded_fallback", "mode": "rule_based_fallback"}
 
@@ -52,16 +89,33 @@ def get_health_status() -> dict[str, Any]:
     elif storage_backend == "gcs":
         checks["uploads_dir"] = {"status": "ok", "storage_backend": "gcs", "writable": True}
     else:
-        up_dir = Path(os.environ.get("CGS_UPLOADS_DIR", str(PROJECT_ROOT / "uploads")))
+        up_dir = Path(get_secret_or_env("CGS_UPLOADS_DIR", str(PROJECT_ROOT / "uploads")))
         try:
             up_dir.mkdir(parents=True, exist_ok=True)
-            checks["uploads_dir"] = {"status": "ok", "storage_backend": "local", "writable": os.access(up_dir, os.W_OK)}
+            writable = _is_dir_writable(up_dir)
+            if writable:
+                checks["uploads_dir"] = {"status": "ok", "storage_backend": "local", "writable": True}
+            else:
+                overall_ok = False
+                checks["uploads_dir"] = {"status": "degraded", "storage_backend": "local", "writable": False}
         except Exception as exc:
             overall_ok = False
-            checks["uploads_dir"] = {"status": "error", "detail": str(exc)}
+            checks["uploads_dir"] = {
+                "status": "degraded",
+                "storage_backend": "local",
+                "writable": False,
+                "detail": str(exc),
+            }
+
+    if overall_ok:
+        top_status = "ok"
+    elif has_error:
+        top_status = "error"
+    else:
+        top_status = "degraded"
 
     return {
-        "status": "ok" if overall_ok else "error",
+        "status": top_status,
         "timestamp_utc": now_str,
         "checks": checks,
     }
