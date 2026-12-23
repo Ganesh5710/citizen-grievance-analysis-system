@@ -15,7 +15,6 @@ from core.auth.helpers import (
     _clear_failed_attempts,
     _hydrate_user_in_conn,
     _logger,
-    _row_to_user,
     _validate_contact_fields,
     _validate_department_for_role,
     _write_audit_log,
@@ -36,7 +35,11 @@ from core.utils import (
     validate_password_strength,
     validate_username,
 )
-from notifications.service import _send_via_smtp, reserve_email_send_slot_in_conn
+from notifications.service import (
+    _send_via_smtp,
+    refund_email_send_slot,
+    reserve_email_send_slot_in_conn,
+)
 
 _RESET_MAX_VERIFY_ATTEMPTS = 5
 
@@ -145,6 +148,7 @@ def request_password_reset(
                     f"This code expires in {ttl_mins} minutes and can only be used once.",
                 )
             except Exception as exc:
+                refund_email_send_slot(user_row["email"], "password_reset")
                 _logger.warning("Password reset email delivery failed for user_id=%s: %s", user_row["id"], exc)
         else:
             dev_otp = code
@@ -253,7 +257,7 @@ def confirm_password_reset(
         revoke_all_user_sessions_in_conn(conn, user_row["id"], now_str=now_str)
         _clear_failed_attempts(conn, user_row["username"])
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_row["id"],)).fetchone()
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def _derive_unique_username(conn: sqlite3.Connection, email: str, preferred: str | None = None) -> str:

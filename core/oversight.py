@@ -173,6 +173,26 @@ def get_super_admin_notifications(
 def mark_notification_read(actor: dict | None, notification_id: int) -> None:
     require(actor, "view_admin_oversight")
     with closing(_db.get_connection()) as conn, conn:
+        if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+            did = int(actor["district_id"])
+            d_row = conn.execute("SELECT name FROM districts WHERE id = ?", (did,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT n.id, n.user_id, n.target_role, n.title, c.district_id AS comp_district_id
+                FROM notifications n
+                LEFT JOIN complaints c ON c.id = n.complaint_id
+                WHERE n.id = ?
+                """,
+                (int(notification_id),),
+            ).fetchone()
+            if row is not None:
+                in_scope = (
+                    row["user_id"] == actor["id"]
+                    or (row["target_role"] == "super_admin" and row["comp_district_id"] == did)
+                    or (row["target_role"] == "super_admin" and d_row and str(row["title"] or "").endswith(f"({d_row['name']})"))
+                )
+                if not in_scope:
+                    raise PermissionError("Cannot mark notifications from another district as read.")
         conn.execute(
             "UPDATE notifications SET is_read = 1 WHERE id = ?",
             (int(notification_id),),
@@ -182,7 +202,27 @@ def mark_notification_read(actor: dict | None, notification_id: int) -> None:
 def mark_all_notifications_read(actor: dict | None) -> None:
     require(actor, "view_admin_oversight")
     with closing(_db.get_connection()) as conn, conn:
-        conn.execute("UPDATE notifications SET is_read = 1 WHERE target_role = 'super_admin'")
+        if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+            did = int(actor["district_id"])
+            d_row = conn.execute("SELECT name FROM districts WHERE id = ?", (did,)).fetchone()
+            d_pat = f"%({d_row['name']})" if d_row else "__no_dist__"
+            conn.execute(
+                """
+                UPDATE notifications
+                SET is_read = 1
+                WHERE user_id = ?
+                   OR (
+                       target_role = 'super_admin'
+                       AND (
+                           complaint_id IN (SELECT id FROM complaints WHERE district_id = ?)
+                           OR title LIKE ?
+                       )
+                   )
+                """,
+                (int(actor["id"]), did, d_pat),
+            )
+        else:
+            conn.execute("UPDATE notifications SET is_read = 1 WHERE target_role = 'super_admin'")
 
 
 def get_admin_oversight_metrics(actor: dict | None, now: datetime | None = None) -> list[dict]:
@@ -357,7 +397,13 @@ def get_district_ranking_metrics(
     require(actor, "view_admin_oversight")
     now_dt = _utc_now(now)
     with closing(_db.get_connection()) as conn:
-        dists = conn.execute("SELECT id, name FROM districts WHERE COALESCE(is_active, 1) = 1 ORDER BY name").fetchall()
+        if actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+            dists = conn.execute(
+                "SELECT id, name FROM districts WHERE COALESCE(is_active, 1) = 1 AND id = ? ORDER BY name",
+                (int(actor["district_id"]),),
+            ).fetchall()
+        else:
+            dists = conn.execute("SELECT id, name FROM districts WHERE COALESCE(is_active, 1) = 1 ORDER BY name").fetchall()
         comps = conn.execute(
             """
             SELECT district_id, status, due_at, created_at, resolved_at

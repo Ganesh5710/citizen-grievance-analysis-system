@@ -20,7 +20,6 @@ from core.auth.helpers import (
     _logger,
     _record_failed_attempt,
     _record_unknown_attempt,
-    _row_to_user,
     _validate_contact_fields,
     _validate_registration_inputs,
     _write_audit_log,
@@ -36,7 +35,11 @@ from core.security import (
     verify_password,
 )
 from core.utils import format_utc, normalize_person_name, parse_utc, utc_now
-from notifications.service import _send_via_smtp, reserve_email_send_slot_in_conn
+from notifications.service import (
+    _send_via_smtp,
+    refund_email_send_slot,
+    reserve_email_send_slot_in_conn,
+)
 
 
 def register(
@@ -64,6 +67,12 @@ def register(
 
     try:
         with closing(get_connection()) as conn, conn:
+            dup_uname = conn.execute(
+                "SELECT 1 FROM users WHERE lower(username) = lower(?)",
+                (clean_username,),
+            ).fetchone()
+            if dup_uname is not None:
+                raise ValueError(f"Username '{clean_username}' is already taken.")
             if clean_email:
                 dup_email = conn.execute(
                     "SELECT 1 FROM users WHERE lower(email) = lower(?) AND anonymized_at IS NULL",
@@ -90,10 +99,10 @@ def register(
             )
             user_id = cursor.lastrowid
             row = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user_id,)).fetchone()
+            user_dict = _hydrate_user_in_conn(conn, row)
     except INTEGRITY_ERRORS:
         raise ValueError(f"Username '{clean_username}' is already taken.")
 
-    user_dict = _row_to_user(row)
     if dup_phone_warning:
         user_dict["warning_duplicate_mobile"] = True
     return user_dict
@@ -171,8 +180,14 @@ def login(username: str, password: str, now: datetime | None = None) -> dict | N
     return user
 
 
-def change_own_password(user: dict | None, current_password: str, new_password: str) -> dict:
-    """Allow an authenticated user to change password (with strength check) and revoke prior sessions."""
+def change_own_password(
+    user: dict | None,
+    current_password: str,
+    new_password: str,
+    *,
+    current_session_token: str | None = None,
+) -> dict:
+    """Allow an authenticated user to change password (with strength check) and revoke other sessions."""
     if not isinstance(user, dict) or "id" not in user:
         raise PermissionError("Authentication required to change password.")
     from core.utils import validate_password_strength
@@ -188,12 +203,28 @@ def change_own_password(user: dict | None, current_password: str, new_password: 
         if not verify_password(current_password, row["password_hash"], row["salt"]):
             raise ValueError("Current password is incorrect.")
 
+        keep_sid: int | None = None
+        if isinstance(current_session_token, str) and "." in current_session_token:
+            sid_part, secret_part = current_session_token.strip().split(".", 1)
+            if sid_part.isdigit():
+                srow = conn.execute(
+                    "SELECT id, user_id, token_hash, token_salt, revoked_at FROM sessions WHERE id = ?",
+                    (int(sid_part),),
+                ).fetchone()
+                if (
+                    srow is not None
+                    and int(srow["user_id"]) == int(user["id"])
+                    and srow["revoked_at"] is None
+                    and verify_password(secret_part, srow["token_hash"], srow["token_salt"])
+                ):
+                    keep_sid = int(srow["id"])
+
         pw_hash, salt = hash_password(new_password)
         conn.execute(
             "UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE id = ?",
             (pw_hash, salt, user["id"]),
         )
-        revoke_all_user_sessions_in_conn(conn, user["id"])
+        revoke_all_user_sessions_in_conn(conn, user["id"], except_session_id=keep_sid)
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user["id"],)).fetchone()
         return _hydrate_user_in_conn(conn, updated)
 
@@ -258,8 +289,7 @@ def update_own_preferences(
             (clean_full_name, lang, clean_phone, clean_email, verified_val, email_notif, in_app_notif, user["id"]),
         )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (user["id"],)).fetchone()
-
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def verify_user_email(
@@ -268,10 +298,14 @@ def verify_user_email(
     verified: bool = True,
     target_user_id: int | None = None,
 ) -> dict:
-    """Verify (or unverify) a user's validated email address."""
+    """Administrative email verification (or unverification); self-verification requires OTP."""
     if not isinstance(actor, dict) or "id" not in actor:
         raise PermissionError("Authentication required.")
     uid = int(target_user_id) if target_user_id is not None else int(actor["id"])
+    if verified and uid == int(actor["id"]):
+        raise PermissionError(
+            "Email self-verification is disabled. Please verify your email using the OTP confirmation flow."
+        )
     if uid != int(actor["id"]):
         require(actor, "manage_users")
     with closing(get_connection()) as conn, conn:
@@ -282,7 +316,7 @@ def verify_user_email(
             raise ValueError("A valid email address must be saved before verification.")
         conn.execute("UPDATE users SET email_verified = ? WHERE id = ?", (1 if verified else 0, uid))
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (uid,)).fetchone()
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def revoke_all_user_sessions_in_conn(
@@ -290,13 +324,20 @@ def revoke_all_user_sessions_in_conn(
     user_id: int,
     *,
     now_str: str | None = None,
+    except_session_id: int | None = None,
 ) -> None:
-    """Revoke every active persistent server-side session for a user."""
+    """Revoke active persistent server-side sessions for a user (optionally keeping one session)."""
     ts = now_str or format_utc(utc_now())
-    conn.execute(
-        "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-        (ts, int(user_id)),
-    )
+    if except_session_id is not None:
+        conn.execute(
+            "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id != ?",
+            (ts, int(user_id), int(except_session_id)),
+        )
+    else:
+        conn.execute(
+            "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+            (ts, int(user_id)),
+        )
 
 
 def create_persistent_session(
@@ -507,14 +548,18 @@ def send_email_otp(
         f"Your 6-digit verification code ({purpose.replace('_', ' ')}) is: {code}\n"
         f"This code expires in {eff_ttl} minutes and allows at most 5 attempts."
     )
-    if smtp_sender is not None:
-        smtp_sender(clean_email, subject, body)
-        delivery_mode = "smtp"
-    elif smtp_mode != "console":
-        _send_via_smtp(clean_email, subject, body)
-        delivery_mode = "smtp"
-    else:
-        delivery_mode = "console"
+    try:
+        if smtp_sender is not None:
+            smtp_sender(clean_email, subject, body)
+            delivery_mode = "smtp"
+        elif smtp_mode != "console":
+            _send_via_smtp(clean_email, subject, body)
+            delivery_mode = "smtp"
+        else:
+            delivery_mode = "console"
+    except Exception:
+        refund_email_send_slot(clean_email, f"otp_{purpose}")
+        raise
 
     return {
         "email": clean_email,

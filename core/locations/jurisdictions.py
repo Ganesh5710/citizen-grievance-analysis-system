@@ -262,6 +262,9 @@ def set_village_coverage(
             if int(tv["district_id"]) != int(actor["district_id"]):
                 raise PermissionError("You can only configure village coverage inside your own district.")
 
+        if tv["mandal_id"] is None:
+            raise ValueError("Selected town/village is missing a mandal assignment.")
+
         existing = conn.execute(
             "SELECT size_category, target_employees FROM village_coverage WHERE town_village_id = ?",
             (int(town_village_id),),
@@ -358,7 +361,8 @@ def get_mandal_village_coverage(
             LEFT JOIN user_jurisdictions uj ON uj.jurisdiction_unit_id = ju.id
             LEFT JOIN users u ON u.id = uj.user_id
             WHERE {' AND '.join(clauses)}
-            GROUP BY tv.id
+            GROUP BY tv.id, tv.name, tv.mandal_id, m.name, tv.district_id, d.name,
+                     vc.size_category, vc.target_employees
             ORDER BY assigned_count ASC, tv.name ASC
             """,
             tuple(params),

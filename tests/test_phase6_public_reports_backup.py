@@ -110,7 +110,9 @@ class TestPhase6PublicReportsBackup(unittest.TestCase):
         cls.adm_guntur_verified = auth_mod.update_own_preferences(
             cls.adm_guntur, email="guntur.admin@example.com", email_notifications=True
         )
-        cls.adm_guntur_verified = auth_mod.verify_user_email(cls.adm_guntur_verified, verified=True)
+        cls.adm_guntur_verified = auth_mod.verify_user_email(
+            cls.sa, verified=True, target_user_id=cls.adm_guntur_verified["id"]
+        )
 
         cls.emp_guntur = auth_mod.create_user_account(
             cls.adm_guntur, "p6_emp_secret_name", "Secret Officer Ravi", "Pass@1234", "employee",

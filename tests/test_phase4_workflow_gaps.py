@@ -222,11 +222,11 @@ class TestPhase4WorkflowGaps(unittest.TestCase):
         esc_paused = sla_mod.run_escalation_check(now=t_orig_due + timedelta(hours=2))
         self.assertEqual(esc_paused["escalated_to_1"], 0)
 
-        # Resume after 6 hours -> due_at shifts +6h cleanly
+        # Resume after 6 hours -> restores pre-pause status ('Assigned') & shifts due_at +6h
         resumed = comp_mod.resume_complaint_sla(
             self.adm_mgl, c["id"], "PWD permit approved", now=t_created + timedelta(hours=8)
         )
-        self.assertEqual(resumed["status"], "In Progress")
+        self.assertEqual(resumed["status"], "Assigned")
         self.assertEqual(resumed["total_paused_seconds"], 6 * 3600)
         self.assertEqual(sla_mod.parse_utc(resumed["due_at"]), t_orig_due + timedelta(hours=6))
 

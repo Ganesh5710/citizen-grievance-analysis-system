@@ -48,8 +48,8 @@ def claim_complaint(actor: dict | None, complaint_id: int) -> dict:
                     raise PermissionError("You can only claim complaints in your own mandal.")
         if row["assigned_to"] is not None:
             raise ValueError("Complaint is already assigned.")
-        if row["status"] in ("Resolved", "Closed"):
-            raise ValueError("Cannot claim a Resolved or Closed complaint.")
+        if row["status"] in ("Resolved", "Closed", "Withdrawn", "Paused"):
+            raise ValueError(f"Cannot claim a {row['status']} complaint.")
 
         old_status = row["status"]
         new_status = "Assigned" if old_status in ("Awaiting Assignment", "Pending", "Submitted") else old_status
@@ -145,6 +145,8 @@ def assign_task(
         _assert_admin_jurisdiction(
             conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
         )
+        if row["status"] in ("Resolved", "Closed", "Withdrawn"):
+            raise ValueError(f"Cannot assign or reassign a {row['status']} complaint.")
 
         new_emp_username = "Unassigned"
         if employee_id is not None:
@@ -281,8 +283,8 @@ def accept_task(actor: dict | None, complaint_id: int) -> dict:
             raise ValueError(f"Complaint with id {complaint_id} not found.")
         if row["assigned_to"] != actor.get("id"):
             raise PermissionError("You can only accept tasks assigned to you.")
-        if row["status"] in ("Resolved", "Closed"):
-            raise ValueError("Cannot accept an already Resolved or Closed complaint.")
+        if row["status"] in ("Resolved", "Closed", "Withdrawn", "Paused"):
+            raise ValueError(f"Cannot accept a {row['status']} complaint.")
 
         old_status = row["status"]
         new_status = "In Progress" if old_status in ("Assigned", "Pending", "Reopened") else old_status

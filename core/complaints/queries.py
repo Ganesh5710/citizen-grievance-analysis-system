@@ -246,7 +246,7 @@ def get_department_employees(
             LEFT JOIN complaints c
                    ON c.assigned_to = u.id
                   AND c.is_deleted = 0
-                  AND c.status NOT IN ('Resolved', 'Closed')
+                  AND c.status NOT IN ('Resolved', 'Closed', 'Withdrawn')
             WHERE {' AND '.join(where)}
             GROUP BY u.id, u.username, u.full_name, u.district_id, u.mandal_id
             ORDER BY open_count ASC, u.id ASC
@@ -266,7 +266,9 @@ def get_suggested_employee(actor: dict | None, complaint_id: int) -> dict | None
         ).fetchone()
         if comp is None:
             return None
-        _assert_admin_jurisdiction(conn, actor, comp["district_id"], comp["department_id"])
+        _assert_admin_jurisdiction(
+            conn, actor, comp["district_id"], comp["department_id"], mandal_id=comp["mandal_id"]
+        )
         return _pick_least_loaded_employee(
             conn,
             comp["department_id"],

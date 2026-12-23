@@ -13,14 +13,24 @@ import csv
 from datetime import datetime, timedelta
 import io
 import json
+from pathlib import Path
 import secrets
 from typing import Any
 
 from core.config import get_env_int, get_env_str
 import core.database as _db
+from core.images import get_uploads_dir
 from core.permissions import require
 from core.security import hash_password, sanitize_text
 from core.utils import format_utc, utc_now
+
+
+def _csv_safe(val: Any) -> str:
+    """Neutralize CSV/spreadsheet formula injection on exported cells."""
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
 
 
 def get_retention_days() -> int:
@@ -60,6 +70,8 @@ def _anonymize_user_in_conn(
     *,
     actor_label: str | None = None,
 ) -> dict[str, Any]:
+    u_info = conn.execute("SELECT email FROM users WHERE id = ?", (uid,)).fetchone()
+    old_email = str(u_info["email"] or "").strip() if u_info else ""
     anon_username = f"anon_user_{uid}_{secrets.token_hex(3)}"
     rand_hash, rand_salt = hash_password(secrets.token_urlsafe(32))
 
@@ -88,7 +100,11 @@ def _anonymize_user_in_conn(
     conn.execute(
         """
         UPDATE complaints
-        SET location = 'Anonymized Area',
+        SET text = '[Anonymized grievance text]',
+            location = 'Anonymized Area',
+            pincode = '',
+            latitude = NULL,
+            longitude = NULL,
             house_no = '',
             street = '',
             landmark = '',
@@ -102,6 +118,80 @@ def _anonymize_user_in_conn(
         """,
         (now_str, uid),
     )
+
+    # Scrub attached photos (rows + local files on disk)
+    img_rows = conn.execute(
+        """
+        SELECT ci.id, ci.complaint_id, ci.stored_filename, ci.storage_backend
+        FROM complaint_images ci
+        WHERE ci.uploaded_by = ?
+           OR ci.complaint_id IN (SELECT id FROM complaints WHERE user_id = ?)
+        """,
+        (uid, uid),
+    ).fetchall()
+    if img_rows:
+        up_root = get_uploads_dir()
+        for ir in img_rows:
+            if (ir["storage_backend"] or "local") == "local" and ir["stored_filename"]:
+                try:
+                    fpath = up_root / str(ir["complaint_id"]) / Path(ir["stored_filename"]).name
+                    if fpath.is_file():
+                        fpath.unlink()
+                except Exception:
+                    pass
+        conn.execute(
+            """
+            UPDATE complaint_images
+            SET original_filename = 'anonymized',
+                storage_key = '',
+                image_bytes = NULL,
+                is_removed = 1,
+                removed_at = COALESCE(removed_at, ?)
+            WHERE uploaded_by = ?
+               OR complaint_id IN (SELECT id FROM complaints WHERE user_id = ?)
+            """,
+            (now_str, uid, uid),
+        )
+
+    conn.execute(
+        """
+        UPDATE complaint_feedback
+        SET comment = ''
+        WHERE user_id = ?
+           OR complaint_id IN (SELECT id FROM complaints WHERE user_id = ?)
+        """,
+        (uid, uid),
+    )
+    conn.execute(
+        """
+        UPDATE complaint_appeals
+        SET reason = '[Anonymized appeal reason]'
+        WHERE user_id = ?
+           OR complaint_id IN (SELECT id FROM complaints WHERE user_id = ?)
+        """,
+        (uid, uid),
+    )
+    if old_email:
+        conn.execute(
+            "DELETE FROM email_otps WHERE user_id = ? OR lower(email) = lower(?)",
+            (uid, old_email),
+        )
+        conn.execute(
+            "DELETE FROM password_reset_codes WHERE user_id = ? OR lower(email) = lower(?)",
+            (uid, old_email),
+        )
+        conn.execute(
+            """
+            UPDATE email_send_logs
+            SET recipient = 'anonymized@redacted.local', ip_address = ''
+            WHERE lower(recipient) = lower(?)
+            """,
+            (old_email,),
+        )
+    else:
+        conn.execute("DELETE FROM email_otps WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM password_reset_codes WHERE user_id = ?", (uid,))
+
     conn.execute(
         """
         INSERT INTO moderation_audit_log
@@ -157,9 +247,24 @@ def purge_expired_personal_data(
                         OR c.status NOT IN ('Resolved', 'Closed', 'Withdrawn')
                     )
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM sessions s
+                  WHERE s.user_id = u.id
+                    AND COALESCE(s.last_seen_at, s.created_at) >= ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM complaint_supports cs
+                  WHERE cs.user_id = u.id
+                    AND cs.created_at >= ?
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM complaint_feedback cf
+                  WHERE cf.user_id = u.id
+                    AND cf.created_at >= ?
+              )
             ORDER BY u.id ASC
             """,
-            (cutoff_str, cutoff_str),
+            (cutoff_str, cutoff_str, cutoff_str, cutoff_str, cutoff_str),
         ).fetchall()
 
         for row in candidates:
@@ -249,6 +354,17 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
             (uid,),
         ).fetchall()
 
+        appeal_rows = conn.execute(
+            """
+            SELECT ca.complaint_id, c.incident_id, ca.reason, ca.status, ca.decision_note, ca.created_at
+            FROM complaint_appeals ca
+            JOIN complaints c ON c.id = ca.complaint_id
+            WHERE ca.user_id = ?
+            ORDER BY ca.id ASC
+            """,
+            (uid,),
+        ).fetchall()
+
     payload = {
         "exported_at_utc": format_utc(utc_now()),
         "retention_policy_days": get_retention_days(),
@@ -256,6 +372,7 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
         "complaints": [dict(r) for r in comp_rows],
         "feedback": [dict(r) for r in fb_rows],
         "supports": [dict(r) for r in sup_rows],
+        "appeals": [dict(r) for r in appeal_rows],
     }
 
     if clean_fmt == "json":
@@ -275,30 +392,35 @@ def export_own_data(actor: dict | None, fmt: str = "json") -> dict[str, Any]:
         "landmark", "digipin", "priority", "status", "text_or_comment", "rating_or_detail", "created_at",
     ])
     p = payload["profile"]
-    writer.writerow([
+    writer.writerow([_csv_safe(v) for v in [
         "profile", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
         f"username={p['username']}; full_name={p['full_name']}; email={p['email']}",
         f"phone={p['phone']}; lang={p['preferred_language']}", p["created_at"],
-    ])
+    ]])
     for c in payload["complaints"]:
-        writer.writerow([
+        writer.writerow([_csv_safe(v) for v in [
             "complaint", c["incident_id"], c["department"],
             c.get("country") or "", c.get("state") or "", c.get("district") or "",
             c.get("mandal") or "", c.get("town_village") or "", c.get("area") or "",
             c.get("pincode") or "", c.get("house_no") or "", c.get("street") or "",
             c.get("landmark") or "", c.get("digipin") or "",
             c["priority"], c["status"], c["text"], c.get("formatted_address") or c["location"], c["created_at"],
-        ])
+        ]])
     for f in payload["feedback"]:
-        writer.writerow([
+        writer.writerow([_csv_safe(v) for v in [
             "feedback", f["incident_id"], "", "", "", "", "", "", "", "", "", "", "", "", "",
             "Accepted" if f["accepted"] else "Reopened", f["comment"] or "", f"rating={f['rating']}", f["created_at"],
-        ])
+        ]])
     for s in payload["supports"]:
-        writer.writerow([
+        writer.writerow([_csv_safe(v) for v in [
             "support", s["incident_id"], "", "", "", "", "", "", "", "", "", "", "", "", "", "",
             "Supported existing cluster", "", s["created_at"],
-        ])
+        ]])
+    for a in payload["appeals"]:
+        writer.writerow([_csv_safe(v) for v in [
+            "appeal", a["incident_id"], "", "", "", "", "", "", "", "", "", "", "", "", "",
+            a["status"], a["reason"], a.get("decision_note") or "", a["created_at"],
+        ]])
 
     return {
         "format": "csv",

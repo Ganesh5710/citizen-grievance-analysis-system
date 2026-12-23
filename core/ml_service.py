@@ -178,20 +178,11 @@ def resolve_review_item(
         if comp is None:
             raise ValueError("Associated complaint not found.")
 
-        if actor and actor.get("role") == "admin":
-            j_rows = conn.execute(
-                "SELECT district_id, department_id FROM admin_jurisdictions WHERE user_id = ?",
-                (actor["id"],),
-            ).fetchall()
-            if j_rows and (
-                comp["district_id"] is None
-                or not any(
-                    int(r["district_id"]) == int(comp["district_id"])
-                    and (r["department_id"] is None or int(r["department_id"]) == int(comp["department_id"]))
-                    for r in j_rows
-                )
-            ):
-                raise PermissionError("You do not have jurisdiction over this review item.")
+        from core.complaints.helpers import _assert_admin_jurisdiction
+
+        _assert_admin_jurisdiction(
+            conn, actor, comp["district_id"], comp["department_id"], mandal_id=comp["mandal_id"]
+        )
 
         if action in ("Confirmed Spam", "Marked Valid"):
             from core.moderation import resolve_spam_in_conn
@@ -268,7 +259,13 @@ def resolve_review_item(
             if corrected_priority != comp["priority"]:
                 from core.sla import compute_due_at
 
-                new_due = compute_due_at(conn, new_dept_id, corrected_priority, comp["created_at"])
+                new_due = compute_due_at(
+                    conn,
+                    new_dept_id,
+                    corrected_priority,
+                    comp["created_at"],
+                    paused_seconds=int(comp["total_paused_seconds"] or 0),
+                )
                 conn.execute(
                     "UPDATE complaints SET priority = ?, due_at = ?, updated_at = ? WHERE id = ?",
                     (corrected_priority, new_due, now, comp["id"]),

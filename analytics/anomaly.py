@@ -223,8 +223,19 @@ def get_anomaly_alerts(actor: dict | None, *, unread_only: bool = False, limit: 
 
     with closing(_db.get_connection()) as conn:
         if role == "super_admin":
-            sql = "SELECT * FROM notifications WHERE target_role = 'super_admin' AND title LIKE 'Spike Alert%'"
-            params: list[Any] = []
+            a_dist = actor.get("district_id")
+            if a_dist is not None:
+                drow = conn.execute("SELECT name FROM districts WHERE id = ?", (int(a_dist),)).fetchone()
+                d_suffix = f"%({drow['name']})" if drow else "__no_dist__"
+                sql = (
+                    "SELECT * FROM notifications "
+                    "WHERE (user_id = ? OR (target_role = 'super_admin' AND title LIKE ?)) "
+                    "AND title LIKE 'Spike Alert%'"
+                )
+                params: list[Any] = [int(actor["id"]), d_suffix]
+            else:
+                sql = "SELECT * FROM notifications WHERE target_role = 'super_admin' AND title LIKE 'Spike Alert%'"
+                params = []
         else:
             sql = "SELECT * FROM notifications WHERE user_id = ? AND title LIKE 'Spike Alert%'"
             params = [actor["id"]]

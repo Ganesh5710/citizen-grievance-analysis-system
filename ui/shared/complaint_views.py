@@ -417,7 +417,7 @@ def _render_hotspot_map(complaints: list[dict], key_prefix: str) -> None:
 
 def render_notification_center(user: dict) -> None:
     """In-app notification inbox & email/in-app preferences bar for every logged-in role."""
-    from core.auth import update_own_preferences, verify_user_email
+    from core.auth import update_own_preferences
     from notifications.service import (
         get_unread_count,
         get_user_inbox,
@@ -498,15 +498,9 @@ def render_notification_center(user: dict) -> None:
                 if user.get("email_verified"):
                     st.success(f"Verified Email: {user['email']}")
                 else:
-                    st.warning(f"Email '{user['email']}' is unverified (emails will not be sent until verified).")
-                    if st.button("Verify Saved Email Address", key=f"np_verify_btn_{user['id']}"):
-                        try:
-                            upd = verify_user_email(user, verified=True)
-                            st.session_state.user = upd
-                            st.session_state["notif_pref_flash"] = "Email verified successfully."
-                            st.rerun()
-                        except (PermissionError, ValueError) as exc:
-                            st.error(str(exc))
+                    st.warning(
+                        f"Email '{user['email']}' is unverified (use the OTP verification flow below to verify an email address)."
+                    )
 
             st.markdown("##### Change Email Address via OTP")
             from core.auth import confirm_email_change, request_email_change

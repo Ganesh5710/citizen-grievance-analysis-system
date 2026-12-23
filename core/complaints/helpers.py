@@ -65,7 +65,7 @@ def _pick_least_loaded_employee(
         LEFT JOIN complaints c
                ON c.assigned_to = u.id
               AND c.is_deleted = 0
-              AND c.status NOT IN ('Resolved', 'Closed')
+              AND c.status NOT IN ('Resolved', 'Closed', 'Withdrawn')
         WHERE {' AND '.join(where)}
         GROUP BY u.id, u.username, u.full_name, u.district_id, u.mandal_id
         ORDER BY {order_expr}

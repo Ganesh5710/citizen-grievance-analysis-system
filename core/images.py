@@ -402,7 +402,7 @@ def add_after_images(actor: dict | None, complaint_id: int, files: list | tuple)
 
     with closing(_db.get_connection()) as conn, conn:
         comp = conn.execute(
-            "SELECT id, department_id, district_id, assigned_to, status, is_deleted FROM complaints WHERE id = ?",
+            "SELECT id, department_id, district_id, mandal_id, assigned_to, status, is_deleted FROM complaints WHERE id = ?",
             (complaint_id,),
         ).fetchone()
         if comp is None or comp["is_deleted"]:
@@ -410,6 +410,14 @@ def add_after_images(actor: dict | None, complaint_id: int, files: list | tuple)
         if actor.get("role") == "employee":
             if comp["assigned_to"] != actor.get("id"):
                 raise PermissionError("Employees can only add after-photos to tasks assigned to them.")
+            if comp["department_id"] != actor.get("department_id"):
+                raise PermissionError("Employees can only add after-photos in their own department.")
+        elif actor.get("role") in ("admin", "super_admin"):
+            from core.complaints.helpers import _assert_admin_jurisdiction
+
+            _assert_admin_jurisdiction(
+                conn, actor, comp["district_id"], comp["department_id"], mandal_id=comp["mandal_id"]
+            )
         existing_after = conn.execute(
             "SELECT COUNT(*) FROM complaint_images WHERE complaint_id = ? AND is_removed = 0 AND photo_stage = 'after'",
             (complaint_id,),
@@ -491,7 +499,8 @@ def remove_image(actor: dict | None, image_id: int, reason: str = "") -> None:
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
             """
-            SELECT ci.id, ci.complaint_id, ci.original_filename, ci.is_removed, c.status, c.is_deleted
+            SELECT ci.id, ci.complaint_id, ci.original_filename, ci.is_removed,
+                   c.status, c.department_id, c.district_id, c.mandal_id, c.is_deleted
             FROM complaint_images ci
             JOIN complaints c ON c.id = ci.complaint_id
             WHERE ci.id = ?
@@ -500,6 +509,11 @@ def remove_image(actor: dict | None, image_id: int, reason: str = "") -> None:
         ).fetchone()
         if row is None or row["is_deleted"] or row["is_removed"]:
             raise ValueError(f"Image with id {image_id} not found.")
+        from core.complaints.helpers import _assert_admin_jurisdiction
+
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
 
         conn.execute(
             "UPDATE complaint_images SET is_removed = 1, removed_by = ?, removed_at = ? WHERE id = ?",

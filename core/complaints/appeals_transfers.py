@@ -102,12 +102,14 @@ def review_withdrawal_request(
 
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
-            "SELECT id, district_id, department_id, status, withdrawal_requested, is_deleted FROM complaints WHERE id = ?",
+            "SELECT id, district_id, mandal_id, department_id, status, withdrawal_requested, is_deleted FROM complaints WHERE id = ?",
             (int(complaint_id),),
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint {complaint_id} not found.")
-        _assert_admin_jurisdiction(conn, actor, row["district_id"], row["department_id"])
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
         if not row["withdrawal_requested"]:
             raise ValueError("No pending withdrawal request on this complaint.")
 
@@ -195,8 +197,9 @@ def transfer_complaint(
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
             """
-            SELECT c.id, c.department_id, d.name AS old_dept_name, c.district_id,
-                   c.priority, c.status, c.assigned_to, u.username AS old_emp, c.is_deleted
+            SELECT c.id, c.department_id, d.name AS old_dept_name, c.district_id, c.mandal_id,
+                   c.priority, c.status, c.assigned_to, u.username AS old_emp, c.is_deleted,
+                   COALESCE(c.total_paused_seconds, 0) AS total_paused_seconds
             FROM complaints c
             JOIN departments d ON d.id = c.department_id
             LEFT JOIN users u ON u.id = c.assigned_to
@@ -206,7 +209,11 @@ def transfer_complaint(
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint {complaint_id} not found.")
-        _assert_admin_jurisdiction(conn, actor, row["district_id"], row["department_id"])
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
+        if row["status"] in ("Resolved", "Closed", "Withdrawn"):
+            raise ValueError(f"Cannot transfer a {row['status']} complaint.")
 
         target_dept = conn.execute(
             "SELECT id, name, is_active FROM departments WHERE id = ?",
@@ -328,7 +335,11 @@ def update_complaint_location(
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint with id {complaint_id} not found.")
-        _assert_admin_jurisdiction(conn, actor, row["district_id"], row["department_id"])
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
+        if row["status"] in ("Resolved", "Closed", "Withdrawn"):
+            raise ValueError(f"Cannot edit location on a {row['status']} complaint.")
 
         old_dist_id = row["district_id"]
         new_dist_id = resolved["district_id"]
@@ -566,7 +577,19 @@ def resume_complaint_sla(
         new_total_paused = int(row["total_paused_seconds"]) + paused_secs
         due_dt = parse_utc(row["due_at"])
         new_due_str = _fmt_dt(due_dt + timedelta(seconds=paused_secs)) if due_dt is not None else row["due_at"]
-        resumed_status = "In Progress" if row["assigned_to"] is not None else "Awaiting Assignment"
+        prev_row = conn.execute(
+            """
+            SELECT old_status FROM complaint_updates
+            WHERE complaint_id = ? AND field_name = 'sla_pause'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (int(complaint_id),),
+        ).fetchone()
+        prior_status = str(prev_row["old_status"] or "").strip() if prev_row else ""
+        if prior_status and prior_status not in ("Paused", "Resolved", "Closed", "Withdrawn"):
+            resumed_status = prior_status
+        else:
+            resumed_status = "In Progress" if row["assigned_to"] is not None else "Awaiting Assignment"
 
         conn.execute(
             """
@@ -723,6 +746,7 @@ def decide_complaint_appeal(
                 """
                 UPDATE complaints
                 SET status = 'Reopened', assigned_to = NULL, assigned_by = NULL,
+                    escalation_level = 0, resolved_at = NULL,
                     due_at = ?, reopen_count = COALESCE(reopen_count, 0) + 1, updated_at = ?
                 WHERE id = ?
                 """,

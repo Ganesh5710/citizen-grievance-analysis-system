@@ -143,6 +143,8 @@ def get_public_transparency_by_district(actor: dict | None = None) -> dict[str, 
             FROM complaints c
             LEFT JOIN districts dist ON dist.id = c.district_id
             WHERE c.is_deleted = 0
+              AND COALESCE(c.is_spam, 0) = 0
+              AND COALESCE(c.is_demo_spike, 0) = 0
             """
         ).fetchall()
 
@@ -183,6 +185,8 @@ def get_public_transparency_by_area(
             LEFT JOIN towns_villages tv ON tv.id = c.town_village_id
             LEFT JOIN wards w ON w.id = c.ward_id
             WHERE c.is_deleted = 0
+              AND COALESCE(c.is_spam, 0) = 0
+              AND COALESCE(c.is_demo_spike, 0) = 0
             """
         ).fetchall()
 

@@ -5,6 +5,7 @@ Staff lifecycle, jurisdiction binding, role updates, vacancy checks, and audit l
 from __future__ import annotations
 
 from contextlib import closing
+import re
 import sqlite3
 
 from core.auth.helpers import (
@@ -12,7 +13,6 @@ from core.auth.helpers import (
     _assert_actor_can_manage_target,
     _count_other_active_state_heads,
     _hydrate_user_in_conn,
-    _row_to_user,
     _validate_contact_fields,
     _validate_department_for_role,
     _validate_registration_inputs,
@@ -139,6 +139,12 @@ def create_user_account(
 
     try:
         with closing(get_connection()) as conn, conn:
+            dup_uname = conn.execute(
+                "SELECT 1 FROM users WHERE lower(username) = lower(?)",
+                (clean_username,),
+            ).fetchone()
+            if dup_uname is not None:
+                raise ValueError(f"Username '{clean_username}' is already taken.")
             resolved_dept_id = _validate_department_for_role(conn, role, department_id)
             for did in all_dist_ids:
                 if conn.execute("SELECT 1 FROM districts WHERE id = ?", (did,)).fetchone() is None:
@@ -337,7 +343,7 @@ def _cascade_employee_deactivation(conn, actor, target, target_user_id: int, now
     open_rows = conn.execute(
         """
         SELECT id, status FROM complaints
-        WHERE is_deleted = 0 AND assigned_to = ? AND status NOT IN ('Resolved', 'Closed')
+        WHERE is_deleted = 0 AND assigned_to = ? AND status NOT IN ('Resolved', 'Closed', 'Withdrawn')
         """,
         (target_user_id,),
     ).fetchall()
@@ -400,7 +406,7 @@ def _cascade_admin_deactivation(conn, actor, target, target_user_id: int, now_st
         open_rows = conn.execute(
             """
             SELECT id, status FROM complaints
-            WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed')
+            WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed', 'Withdrawn')
               AND (assigned_by = ? OR (mandal_id = ? AND status IN ('Assigned', 'In Progress', 'Reopened')))
             """,
             (target_user_id, int(target["mandal_id"])),
@@ -410,14 +416,14 @@ def _cascade_admin_deactivation(conn, actor, target, target_user_id: int, now_st
         open_rows = conn.execute(
             f"""
             SELECT id, status FROM complaints
-            WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed')
+            WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed', 'Withdrawn')
               AND (assigned_by = ? OR (district_id IN ({placeholders}) AND status IN ('Assigned', 'In Progress', 'Reopened')))
             """,
             (target_user_id, *admin_dist_ids),
         ).fetchall()
     else:
         open_rows = conn.execute(
-            "SELECT id, status FROM complaints WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed') AND assigned_by = ?",
+            "SELECT id, status FROM complaints WHERE is_deleted = 0 AND status NOT IN ('Resolved', 'Closed', 'Withdrawn') AND assigned_by = ?",
             (target_user_id,),
         ).fetchall()
 
@@ -790,7 +796,7 @@ def reassign_district_to_admin(
                 (remaining["district_id"] if remaining else None, int(from_admin_id)),
             )
         updated = conn.execute(_USER_SELECT + " WHERE u.id = ?", (int(target_admin_id),)).fetchone()
-    return _row_to_user(updated)
+        return _hydrate_user_in_conn(conn, updated)
 
 
 def get_all_users(actor: dict | None) -> list[dict]:
@@ -948,12 +954,33 @@ def get_audit_logs(actor: dict | None, *, action: str | None = None, limit: int 
     if action:
         clauses.append("action = ?")
         params.append(action)
+
+    dist_pattern = None
     if actor.get("role") == "super_admin":
-        clauses.append("(actor = ? OR new_value LIKE ?)")
-        params.extend([actor.get("username", ""), f"%dist={actor.get('district_id')}%"])
+        a_dist = actor.get("district_id")
+        if a_dist is not None:
+            dist_pattern = re.compile(rf"(?:^|[^0-9A-Za-z_])dist={int(a_dist)}(?:$|[^0-9])")
+            clauses.append("(actor = ? OR new_value LIKE ? OR old_value LIKE ?)")
+            params.extend([actor.get("username", ""), f"%dist={int(a_dist)}%", f"%dist={int(a_dist)}%"])
+        else:
+            clauses.append("actor = ?")
+            params.append(actor.get("username", ""))
+
+    fetch_limit = int(limit) * 5 if dist_pattern is not None else int(limit)
     with closing(get_connection()) as conn:
         rows = conn.execute(
             f"SELECT * FROM audit_logs WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
-            (*params, int(limit)),
+            (*params, fetch_limit),
         ).fetchall()
-    return [dict(r) for r in rows]
+
+    out = [dict(r) for r in rows]
+    if dist_pattern is not None:
+        actor_uname = actor.get("username", "")
+        out = [
+            r
+            for r in out
+            if r.get("actor") == actor_uname
+            or bool(dist_pattern.search(str(r.get("new_value") or "")))
+            or bool(dist_pattern.search(str(r.get("old_value") or "")))
+        ]
+    return out[: int(limit)]

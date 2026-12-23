@@ -74,6 +74,7 @@ def update_complaint(
             SELECT c.incident_id, c.text, c.duration_hours, c.duration_matched_text,
                    c.status, c.department_id, c.district_id, c.mandal_id, c.priority, c.assigned_to,
                    c.due_at, c.resolved_at, c.created_at, c.reopen_count, c.is_deleted,
+                   COALESCE(c.total_paused_seconds, 0) AS total_paused_seconds,
                    d.name AS dept_name,
                    emp.username AS old_emp_username
             FROM complaints c
@@ -128,10 +129,16 @@ def update_complaint(
                 raise ValueError(f"Department with id {target_dept_id} not found.")
             new_dept_name = dept_row["name"]
 
-        # Recalculate due_at when priority or department changes
+        # Recalculate due_at when priority or department changes (preserving paused time)
         target_due_at = row["due_at"]
         if target_dept_id != old_dept_id or target_priority != old_priority or target_due_at is None:
-            target_due_at = compute_due_at(conn, target_dept_id, target_priority, row["created_at"])
+            target_due_at = compute_due_at(
+                conn,
+                target_dept_id,
+                target_priority,
+                row["created_at"],
+                paused_seconds=int(row["total_paused_seconds"] or 0),
+            )
 
         # Handle resolved_at transitions
         target_resolved_at = row["resolved_at"]
@@ -144,12 +151,9 @@ def update_complaint(
 
         # Department change always clears assignment and returns to Awaiting Assignment
         target_assigned_to = row["assigned_to"]
-        target_assigned_at = None
-        new_assignee = None
         dept_changed = target_dept_id != old_dept_id
         if dept_changed:
             target_assigned_to = None
-            target_assigned_at = None
             if target_status in ("Assigned", "In Progress", "Pending"):
                 target_status = "Awaiting Assignment"
 
@@ -212,21 +216,19 @@ def update_complaint(
 
         if dept_changed:
             old_emp_name = row["old_emp_username"] or "Unassigned"
-            new_emp_name = new_assignee["username"] if new_assignee else "Unassigned"
-            if old_emp_name != new_emp_name or row["assigned_to"] is not None:
+            if row["assigned_to"] is not None:
                 conn.execute(
                     """
                     INSERT INTO complaint_updates
                         (complaint_id, employee_id, actor_label, field_name,
                          old_status, new_status, old_value, new_value, source, remark, created_at)
-                    VALUES (?, NULL, 'system', 'assigned_to', ?, ?, ?, ?, 'system', ?, ?)
+                    VALUES (?, NULL, 'system', 'assigned_to', ?, ?, ?, 'Unassigned', 'system', ?, ?)
                     """,
                     (
                         complaint_id,
                         target_status,
                         target_status,
                         old_emp_name,
-                        new_emp_name,
                         f"Updated assignment after department change to {new_dept_name}",
                         now_str,
                     ),
@@ -237,7 +239,7 @@ def update_complaint(
                 """
                 UPDATE complaints
                 SET status = ?, department_id = ?, priority = ?, due_at = ?,
-                    assigned_to = ?, assigned_at = ?, resolved_at = ?, updated_at = ?
+                    assigned_to = ?, assigned_at = NULL, resolved_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -246,7 +248,6 @@ def update_complaint(
                     target_priority,
                     target_due_at,
                     target_assigned_to,
-                    target_assigned_at,
                     target_resolved_at,
                     now_str,
                     complaint_id,

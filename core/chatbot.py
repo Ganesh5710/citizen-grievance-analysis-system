@@ -35,8 +35,9 @@ def _format_ticket_answer(actor: dict, comp: dict, now_dt: datetime) -> str:
         f"- **Status:** {status}",
         f"- **Location:** {loc_str}",
     ]
-    if detail.get("assigned_to_name"):
-        lines.append(f"- **Assigned Officer:** {detail['assigned_to_name']}")
+    assignee_name = detail.get("assigned_full_name") or detail.get("assigned_username")
+    if assignee_name:
+        lines.append(f"- **Assigned Officer:** {assignee_name}")
     elif status == "Awaiting Assignment":
         lines.append("- **Assignment:** Waiting in Mandal queue (auto-escalates after 4 hours if unassigned).")
 

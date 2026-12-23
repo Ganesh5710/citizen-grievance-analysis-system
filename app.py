@@ -10,7 +10,6 @@ import html
 import importlib
 import importlib.util
 from pathlib import Path
-import secrets
 import sys
 
 import pandas as pd
@@ -54,6 +53,7 @@ from core.health import get_health_status
 from core.moderation import generate_captcha_challenge, is_captcha_enabled, verify_captcha_answer
 from core.privacy import get_privacy_notice_markdown
 from core.public_status import lookup_public_status
+from core.utils import utc_now_str
 from ui.shared import inject_shared_css, render_html, render_notification_center
 
 # ── Page config (must be first Streamlit call) ───────────────────────────────
@@ -245,7 +245,7 @@ def render_auth_page() -> None:
                             st.session_state.pop("pending_staff_otp", None)
                             st.session_state.pop("staff_dev_otp_hint", None)
                             st.session_state.user = authed_user
-                            st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                            st.session_state["last_activity_utc"] = utc_now_str()
                             tok = create_persistent_session(authed_user["id"], device_id=pending_otp.get("device_id", "web"))
                             st.session_state["session_token"] = tok
                             st.query_params["_sid"] = tok
@@ -267,25 +267,29 @@ def render_auth_page() -> None:
                             from core.auth import create_persistent_session, requires_login_otp, send_email_otp
 
                             dev_id = st.session_state.setdefault("_client_device_id", "web-browser")
-                            if user.get("email") and requires_login_otp(user, device_id=dev_id):
-                                try:
-                                    otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
-                                    st.session_state["pending_staff_otp"] = {
-                                        "user": user,
-                                        "email": user["email"],
-                                        "role": user["role"],
-                                        "device_id": dev_id,
-                                    }
-                                    if otp_info.get("dev_otp"):
-                                        st.session_state["staff_dev_otp_hint"] = otp_info["dev_otp"]
-                                    st.rerun()
-                                except ValueError as exc:
-                                    st.error(str(exc))
+                            if requires_login_otp(user, device_id=dev_id):
+                                if not (user.get("email") or "").strip():
+                                    st.error(
+                                        "Staff email OTP verification is required, but no official email is configured "
+                                        "for this account. Please contact your administrator."
+                                    )
+                                else:
+                                    try:
+                                        otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
+                                        st.session_state["pending_staff_otp"] = {
+                                            "user": user,
+                                            "email": user["email"],
+                                            "role": user["role"],
+                                            "device_id": dev_id,
+                                        }
+                                        if otp_info.get("dev_otp"):
+                                            st.session_state["staff_dev_otp_hint"] = otp_info["dev_otp"]
+                                        st.rerun()
+                                    except ValueError as exc:
+                                        st.error(str(exc))
                             else:
                                 st.session_state.user = user
-                                st.session_state["last_activity_utc"] = datetime.now(timezone.utc).strftime(
-                                    "%Y-%m-%d %H:%M:%S"
-                                )
+                                st.session_state["last_activity_utc"] = utc_now_str()
                                 tok = create_persistent_session(user["id"], device_id=dev_id)
                                 st.session_state["session_token"] = tok
                                 st.query_params["_sid"] = tok
@@ -421,7 +425,23 @@ def render_auth_page() -> None:
                 pt_go = st.form_submit_button("Check Ticket Status", type="primary")
 
             if pt_go:
-                client_key = st.session_state.setdefault("_pub_client_key", secrets.token_hex(8))
+                _fwd_ip = ""
+                try:
+                    _hdrs = getattr(getattr(st, "context", None), "headers", None)
+                    if _hdrs:
+                        _fwd_ip = (
+                            str(_hdrs.get("x-forwarded-for") or _hdrs.get("x-real-ip") or "")
+                            .split(",")[0]
+                            .strip()
+                        )
+                except Exception:
+                    _fwd_ip = ""
+                if _fwd_ip:
+                    client_key = "ip_" + hashlib.sha256(_fwd_ip.encode("utf-8")).hexdigest()[:16]
+                else:
+                    client_key = "tkt_" + hashlib.sha256(
+                        f"{pt_id.strip().upper()}:{pt_last4.strip()[:2]}".encode("utf-8")
+                    ).hexdigest()[:16]
                 try:
                     info = lookup_public_status(pt_id.strip(), pt_last4.strip(), client_key=client_key)
                     st.success(f"Ticket #{info['incident_id']} — Status: {info['status']} ({info['department']})")
@@ -477,7 +497,12 @@ def render_forced_password_change(user: dict) -> None:
                 st.error("New passwords do not match.")
             else:
                 try:
-                    updated_user = change_own_password(user, cur_pw, new_pw)
+                    updated_user = change_own_password(
+                        user,
+                        cur_pw,
+                        new_pw,
+                        current_session_token=st.session_state.get("session_token"),
+                    )
                     st.session_state.user = updated_user
                     st.session_state.default_pw_active = _db.has_pending_seed_password_reset()
                     st.success("Password updated successfully.")

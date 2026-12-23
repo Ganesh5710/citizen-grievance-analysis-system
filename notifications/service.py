@@ -8,7 +8,7 @@ privacy-minimal email bodies (Ticket ID + Status only), and user notification pr
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 from email.message import EmailMessage
 import re
 import smtplib
@@ -17,7 +17,7 @@ from typing import Any, Callable
 from core.config import get_env_bool, get_env_int, get_env_str
 import core.database as _db
 from core.logging_setup import get_logger
-from core.utils import utc_now, utc_now_str as _utc_now
+from core.utils import format_utc, utc_now, utc_now_str as _utc_now
 
 _logger = get_logger("notifications")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
@@ -56,7 +56,7 @@ def get_email_quota_status(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
-def reserve_email_send_slot_in_conn(
+def check_email_quota_in_conn(
     conn,
     recipient: str,
     *,
@@ -65,18 +65,11 @@ def reserve_email_send_slot_in_conn(
     ip_address: str = "",
     now: datetime | None = None,
 ) -> bool:
-    """
-    Enforce daily quota (`EMAIL_DAILY_LIMIT`, default 250):
-      - >= 90%: pause non-essential emails (returns False, logs 'deferred_quota') while allowing essential OTP/reset/invites.
-      - >= 100%: raise EmailQuotaExceededError with friendly user-facing message.
-    """
+    """Check whether sending is permitted under daily quota without consuming a 'sent' slot yet."""
     daily_limit = max(1, get_env_int("EMAIL_DAILY_LIMIT", 250))
-    today_str = _utc_today(now)
-    now_str = (
-        (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")
-        if now is not None
-        else _utc_now()
-    )
+    now_dt = utc_now(now)
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_str = format_utc(now_dt)
     sent_today = int(
         conn.execute(
             "SELECT COUNT(*) FROM email_send_logs WHERE sent_date = ? AND status = 'sent'",
@@ -96,13 +89,77 @@ def reserve_email_send_slot_in_conn(
             (recipient.lower(), purpose, ip_address or "", today_str, now_str),
         )
         return False
+    return True
 
+
+def record_email_sent_in_conn(
+    conn,
+    recipient: str,
+    *,
+    purpose: str = "general",
+    is_essential: bool = False,
+    ip_address: str = "",
+    status: str = "sent",
+    now: datetime | None = None,
+) -> None:
+    now_dt = utc_now(now)
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_str = format_utc(now_dt)
     conn.execute(
         """
         INSERT INTO email_send_logs (recipient, purpose, is_essential, ip_address, status, sent_date, created_at)
-        VALUES (?, ?, ?, ?, 'sent', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (recipient.lower(), purpose, 1 if is_essential else 0, ip_address or "", today_str, now_str),
+        (recipient.lower(), purpose, 1 if is_essential else 0, ip_address or "", status, today_str, now_str),
+    )
+
+
+def refund_email_send_slot(recipient: str, purpose: str) -> None:
+    """Refund the latest reserved 'sent' slot by marking it 'failed' when SMTP delivery raises."""
+    with closing(_db.get_connection()) as conn, conn:
+        row = conn.execute(
+            """
+            SELECT id FROM email_send_logs
+            WHERE lower(recipient) = lower(?) AND purpose = ? AND status = 'sent'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (recipient.strip(), purpose),
+        ).fetchone()
+        if row is not None:
+            conn.execute("UPDATE email_send_logs SET status = 'failed' WHERE id = ?", (row["id"],))
+
+
+def reserve_email_send_slot_in_conn(
+    conn,
+    recipient: str,
+    *,
+    purpose: str = "general",
+    is_essential: bool = False,
+    ip_address: str = "",
+    now: datetime | None = None,
+) -> bool:
+    """
+    Enforce daily quota (`EMAIL_DAILY_LIMIT`, default 250):
+      - >= 90%: pause non-essential emails (returns False, logs 'deferred_quota') while allowing essential OTP/reset/invites.
+      - >= 100%: raise EmailQuotaExceededError with friendly user-facing message.
+    """
+    if not check_email_quota_in_conn(
+        conn,
+        recipient,
+        purpose=purpose,
+        is_essential=is_essential,
+        ip_address=ip_address,
+        now=now,
+    ):
+        return False
+    record_email_sent_in_conn(
+        conn,
+        recipient,
+        purpose=purpose,
+        is_essential=is_essential,
+        ip_address=ip_address,
+        status="sent",
+        now=now,
     )
     return True
 
@@ -198,7 +255,7 @@ def deliver_pending_emails(
 
             body_txt = r["body"] or r["message"] or ""
             try:
-                allowed_quota = reserve_email_send_slot_in_conn(
+                allowed_quota = check_email_quota_in_conn(
                     conn, email_addr, purpose="notification", is_essential=False, now=now
                 )
             except EmailQuotaExceededError:
@@ -207,6 +264,9 @@ def deliver_pending_emails(
                 continue
             try:
                 transport(email_addr, r["title"], body_txt)
+                record_email_sent_in_conn(
+                    conn, email_addr, purpose="notification", is_essential=False, status="sent", now=now
+                )
                 conn.execute(
                     "UPDATE notifications SET status = 'sent', attempts = ?, last_error = '' WHERE id = ?",
                     (next_attempts, r["id"]),
@@ -499,25 +559,36 @@ def get_user_inbox(
         raise PermissionError("Authentication required.")
     uid = int(actor["id"])
     role = actor.get("role")
+    a_dist = actor.get("district_id")
 
     with closing(_db.get_connection()) as conn:
         if role == "super_admin":
-            where = ["channel = 'in_app'", "(user_id = ? OR (user_id IS NULL AND target_role = 'super_admin'))"]
-            params: list[Any] = [uid]
+            if a_dist is not None:
+                drow = conn.execute("SELECT name FROM districts WHERE id = ?", (int(a_dist),)).fetchone()
+                d_suffix = f"%({drow['name']})" if drow else "__no_dist__"
+                where = [
+                    "n.channel = 'in_app'",
+                    "(n.user_id = ? OR (n.user_id IS NULL AND n.target_role = 'super_admin' AND (c.district_id = ? OR n.title LIKE ?)))",
+                ]
+                params: list[Any] = [uid, int(a_dist), d_suffix]
+            else:
+                where = ["n.channel = 'in_app'", "(n.user_id = ? OR (n.user_id IS NULL AND n.target_role = 'super_admin'))"]
+                params = [uid]
         else:
-            where = ["channel = 'in_app'", "user_id = ?"]
+            where = ["n.channel = 'in_app'", "n.user_id = ?"]
             params = [uid]
         if unread_only:
-            where.append("is_read = 0")
+            where.append("n.is_read = 0")
         params.append(int(limit))
         rows = conn.execute(
             f"""
-            SELECT id, user_id, target_role, complaint_id, incident_id,
-                   type, title, COALESCE(NULLIF(body, ''), message) AS body,
-                   message, is_read, channel, status, attempts, created_at
-            FROM notifications
+            SELECT n.id, n.user_id, n.target_role, n.complaint_id, n.incident_id,
+                   n.type, n.title, COALESCE(NULLIF(n.body, ''), n.message) AS body,
+                   n.message, n.is_read, n.channel, n.status, n.attempts, n.created_at
+            FROM notifications n
+            LEFT JOIN complaints c ON c.id = n.complaint_id
             WHERE {' AND '.join(where)}
-            ORDER BY is_read ASC, created_at DESC, id DESC
+            ORDER BY n.is_read ASC, n.created_at DESC, n.id DESC
             LIMIT ?
             """,
             params,
@@ -537,10 +608,30 @@ def mark_user_notification_read(actor: dict | None, notification_id: int) -> Non
     uid = int(actor["id"])
     with closing(_db.get_connection()) as conn, conn:
         if actor.get("role") == "super_admin":
-            conn.execute(
-                "UPDATE notifications SET is_read = 1 WHERE id = ? AND (user_id = ? OR target_role = 'super_admin')",
-                (int(notification_id), uid),
-            )
+            a_dist = actor.get("district_id")
+            if a_dist is not None:
+                drow = conn.execute("SELECT name FROM districts WHERE id = ?", (int(a_dist),)).fetchone()
+                d_suffix = f"%({drow['name']})" if drow else "__no_dist__"
+                conn.execute(
+                    """
+                    UPDATE notifications
+                    SET is_read = 1
+                    WHERE id = ?
+                      AND (
+                          user_id = ?
+                          OR (
+                              user_id IS NULL AND target_role = 'super_admin'
+                              AND (complaint_id IN (SELECT id FROM complaints WHERE district_id = ?) OR title LIKE ?)
+                          )
+                      )
+                    """,
+                    (int(notification_id), uid, int(a_dist), d_suffix),
+                )
+            else:
+                conn.execute(
+                    "UPDATE notifications SET is_read = 1 WHERE id = ? AND (user_id = ? OR target_role = 'super_admin')",
+                    (int(notification_id), uid),
+                )
         else:
             conn.execute(
                 "UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?",
@@ -554,10 +645,30 @@ def mark_all_user_notifications_read(actor: dict | None) -> None:
     uid = int(actor["id"])
     with closing(_db.get_connection()) as conn, conn:
         if actor.get("role") == "super_admin":
-            conn.execute(
-                "UPDATE notifications SET is_read = 1 WHERE channel = 'in_app' AND (user_id = ? OR target_role = 'super_admin')",
-                (uid,),
-            )
+            a_dist = actor.get("district_id")
+            if a_dist is not None:
+                drow = conn.execute("SELECT name FROM districts WHERE id = ?", (int(a_dist),)).fetchone()
+                d_suffix = f"%({drow['name']})" if drow else "__no_dist__"
+                conn.execute(
+                    """
+                    UPDATE notifications
+                    SET is_read = 1
+                    WHERE channel = 'in_app'
+                      AND (
+                          user_id = ?
+                          OR (
+                              user_id IS NULL AND target_role = 'super_admin'
+                              AND (complaint_id IN (SELECT id FROM complaints WHERE district_id = ?) OR title LIKE ?)
+                          )
+                      )
+                    """,
+                    (uid, int(a_dist), d_suffix),
+                )
+            else:
+                conn.execute(
+                    "UPDATE notifications SET is_read = 1 WHERE channel = 'in_app' AND (user_id = ? OR target_role = 'super_admin')",
+                    (uid,),
+                )
         else:
             conn.execute(
                 "UPDATE notifications SET is_read = 1 WHERE channel = 'in_app' AND user_id = ?",

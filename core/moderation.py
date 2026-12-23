@@ -92,7 +92,8 @@ def detect_gibberish(text: str, rules: dict[str, Any] | None = None) -> str | No
     if not s:
         return "Empty complaint text"
 
-    if re.search(rf"(.)\1{{{max_run},}}", s, re.IGNORECASE):
+    repeat_threshold = max(1, max_run - 1)
+    if re.search(rf"(.)\1{{{repeat_threshold},}}", s, re.IGNORECASE):
         return "Repeated character spam"
 
     non_space = re.sub(r"\s+", "", s)
@@ -394,10 +395,35 @@ def lift_spam_block(actor: dict | None, target_user_id: int, reason: str) -> dic
 
 def get_moderation_audit_logs(actor: dict | None, limit: int = 100) -> list[dict]:
     require(actor, "manage_moderation")
+    clauses = ["1=1"]
+    params: list[Any] = []
+    if actor and actor.get("role") == "super_admin" and actor.get("district_id") is not None:
+        clauses.append(
+            "(c.district_id = ? OR (m.complaint_id IS NULL AND u.district_id = ?))"
+        )
+        did = int(actor["district_id"])
+        params.extend([did, did])
+    elif actor and actor.get("role") == "admin":
+        a_dist = actor.get("district_id")
+        a_mandal = actor.get("mandal_id")
+        if a_mandal is not None:
+            clauses.append("(c.mandal_id = ? OR (m.complaint_id IS NULL AND u.mandal_id = ?))")
+            params.extend([int(a_mandal), int(a_mandal)])
+        elif a_dist is not None:
+            clauses.append("(c.district_id = ? OR (m.complaint_id IS NULL AND u.district_id = ?))")
+            params.extend([int(a_dist), int(a_dist)])
     with closing(_db.get_connection()) as conn:
         rows = conn.execute(
-            "SELECT * FROM moderation_audit_log ORDER BY created_at DESC, id DESC LIMIT ?",
-            (int(limit),),
+            f"""
+            SELECT m.*
+            FROM moderation_audit_log m
+            LEFT JOIN complaints c ON c.id = m.complaint_id
+            LEFT JOIN users u ON u.id = m.target_user_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT ?
+            """,
+            (*params, int(limit)),
         ).fetchall()
     return [dict(r) for r in rows]
 

@@ -26,8 +26,15 @@ def get_target_hours(conn, department_id: int, priority: str) -> int:
     return int(_db.DEFAULT_SLA_HOURS.get(priority, 48))
 
 
-def compute_due_at(conn, department_id: int, priority: str, base_dt: datetime | str | None = None) -> str:
-    """Return due_at UTC timestamp string = base_dt + SLA target_hours."""
+def compute_due_at(
+    conn,
+    department_id: int,
+    priority: str,
+    base_dt: datetime | str | None = None,
+    *,
+    paused_seconds: int = 0,
+) -> str:
+    """Return due_at UTC timestamp string = base_dt + SLA target_hours + paused_seconds."""
     if isinstance(base_dt, str):
         parsed = parse_utc(base_dt) or _utc_now()
     elif isinstance(base_dt, datetime):
@@ -35,7 +42,7 @@ def compute_due_at(conn, department_id: int, priority: str, base_dt: datetime | 
     else:
         parsed = _utc_now()
     hours = get_target_hours(conn, department_id, priority)
-    return _fmt_dt(parsed + timedelta(hours=hours))
+    return _fmt_dt(parsed + timedelta(hours=hours, seconds=max(0, int(paused_seconds or 0))))
 
 
 def get_sla_policies(actor: dict | None) -> list[dict]:
@@ -140,6 +147,7 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
     escalated_3 = 0
     auto_closed = 0
     escalated_events: list[tuple[int, int]] = []
+    auto_closed_ids: list[int] = []
 
     with closing(_db.get_connection()) as conn, conn:
         open_rows = conn.execute(
@@ -251,11 +259,19 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
                     ),
                 )
                 auto_closed += 1
+                auto_closed_ids.append(int(r["id"]))
 
-    if escalated_events:
+    if escalated_events or auto_closed_ids:
         from notifications.service import emit_complaint_event
         for cid, lvl in escalated_events:
             emit_complaint_event("complaint_escalated", cid, detail_note=f"Escalation Level {lvl}")
+        for cid in auto_closed_ids:
+            emit_complaint_event(
+                "status_changed",
+                cid,
+                status_label="Closed",
+                detail_note="Auto-closed after 7 days without citizen response",
+            )
 
     return {
         "escalated_to_1": escalated_1,
@@ -266,7 +282,7 @@ def run_escalation_check(now: datetime | None = None) -> dict[str, int]:
 
 
 def acknowledge_escalation(actor: dict | None, complaint_id: int, note: str) -> None:
-    """Allow Admin or Super Admin to log an acknowledgement note on an escalated complaint."""
+    """Allow Admin or Super Admin within jurisdiction to log an acknowledgement note on an escalated complaint."""
     require(actor, "assign_complaint")
 
     clean_note = sanitize_text(note, max_length=1000, field_name="Acknowledgement note")
@@ -274,13 +290,18 @@ def acknowledge_escalation(actor: dict | None, complaint_id: int, note: str) -> 
         raise ValueError("Acknowledgement note must be at least 3 characters long.")
 
     now_str = _fmt_dt(_utc_now())
+    from core.complaints.helpers import _assert_admin_jurisdiction
+
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
-            "SELECT id, status, escalation_level, is_deleted FROM complaints WHERE id = ?",
+            "SELECT id, status, district_id, department_id, mandal_id, escalation_level, is_deleted FROM complaints WHERE id = ?",
             (complaint_id,),
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint with id {complaint_id} not found.")
+        _assert_admin_jurisdiction(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
 
         conn.execute(
             "UPDATE complaints SET updated_at = ? WHERE id = ?",

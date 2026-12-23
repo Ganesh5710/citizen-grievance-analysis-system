@@ -98,8 +98,10 @@ class TestPhase3Notifications(unittest.TestCase):
         self.assertIn("in_app_id", res_unver)
         self.assertNotIn("email_id", res_unver)
 
-        # Verify email -> email queued with minimal PII body (Ticket ID + Status ONLY!)
-        u = auth_mod.verify_user_email(u, verified=True)
+        # Self-verification without OTP is blocked; admin verification marks email verified
+        with self.assertRaises(PermissionError):
+            auth_mod.verify_user_email(u, verified=True)
+        u = auth_mod.verify_user_email(self.sa, verified=True, target_user_id=u["id"])
         self.assertTrue(u["email_verified"])
 
         sent_payloads: list[tuple[str, str, str]] = []
@@ -129,7 +131,7 @@ class TestPhase3Notifications(unittest.TestCase):
     def test_02_smtp_failure_records_retries_up_to_3_without_crashing(self):
         u_smtp = auth_mod.register("p3_cit_smtp", "SMTP User", "Pass@1234")
         u_smtp = auth_mod.update_own_preferences(u_smtp, email="smtp.test@example.com", email_notifications=True)
-        u_smtp = auth_mod.verify_user_email(u_smtp, verified=True)
+        u_smtp = auth_mod.verify_user_email(self.sa, verified=True, target_user_id=u_smtp["id"])
 
         def always_fail(to, subj, body):
             raise ConnectionRefusedError("SMTP server unreachable")
@@ -165,7 +167,7 @@ class TestPhase3Notifications(unittest.TestCase):
         # Citizen opted out of email, kept in-app ON
         cit2 = auth_mod.register("p3_cit2", "Citizen Two", "Pass@1234")
         cit2 = auth_mod.update_own_preferences(cit2, email="cit2@example.com", email_notifications=False, in_app_notifications=True)
-        auth_mod.verify_user_email(cit2, verified=True)
+        auth_mod.verify_user_email(self.sa, verified=True, target_user_id=cit2["id"])
 
         # Submit -> complaint_created in-app (no email since opted out!)
         inc = comp_mod.submit_complaint(

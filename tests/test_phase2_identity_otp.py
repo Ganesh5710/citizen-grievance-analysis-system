@@ -240,7 +240,10 @@ class TestPhase2IdentityOtpSessions(unittest.TestCase):
         os.environ["EMAIL_DAILY_LIMIT"] = "10"
 
         cit = auth_mod.register("quota_cit", "Quota Cit", "Pass!2026", email="quota.cit@example.com")
-        auth_mod.verify_user_email(cit, verified=True)
+        otp_info = auth_mod.send_email_otp(cit["email"], "signup", user_id=cit["id"], now=t0)
+        auth_mod.verify_email_otp(cit["email"], "signup", otp_info["dev_otp"], now=t0)
+        with closing(db_mod.get_connection()) as conn, conn:
+            conn.execute("DELETE FROM email_send_logs")
 
         # Simulate 9 sent emails today (= 90% of 10)
         today_str = t0.strftime("%Y-%m-%d")

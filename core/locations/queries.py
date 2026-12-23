@@ -420,12 +420,29 @@ def resolve_location_selection(
                 raise ValueError(f"Selected district does not match pincode '{clean_pin}'.")
 
             pin_areas = pin_info["areas"]
+            if mandal_id is not None and any(a.get("mandal_id") is not None for a in pin_areas):
+                if not any(
+                    a.get("mandal_id") is not None and int(a["mandal_id"]) == int(mandal_id)
+                    for a in pin_areas
+                ):
+                    raise ValueError(f"Selected mandal does not match pincode '{clean_pin}'.")
+            if town_village_id is not None and any(a.get("town_village_id") is not None for a in pin_areas):
+                if not any(
+                    a.get("town_village_id") is not None and int(a["town_village_id"]) == int(town_village_id)
+                    for a in pin_areas
+                ):
+                    raise ValueError(f"Selected town/village does not match pincode '{clean_pin}'.")
             if area_id is not None:
                 chosen_area = next((a for a in pin_areas if a["area_id"] == int(area_id)), None)
                 if chosen_area is None:
                     raise ValueError(f"Selected area does not belong to pincode '{clean_pin}'.")
             else:
-                chosen_area = pin_areas[0]
+                matching = [
+                    a for a in pin_areas
+                    if (mandal_id is None or a.get("mandal_id") is None or int(a["mandal_id"]) == int(mandal_id))
+                    and (town_village_id is None or a.get("town_village_id") is None or int(a["town_village_id"]) == int(town_village_id))
+                ]
+                chosen_area = matching[0] if matching else pin_areas[0]
 
             eff_lat = chosen_area["latitude"]
             eff_lon = chosen_area["longitude"]

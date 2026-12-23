@@ -195,9 +195,6 @@ def submit_complaint(
 
         # Flagged spam starts in 'Submitted' (never assigned); normal goes to 'Awaiting Assignment'
         initial_status = "Submitted" if safety["is_flagged"] else "Awaiting Assignment"
-        assignee = None
-        assigned_to = None
-        assigned_at = None
 
         cursor = conn.execute(
             """
@@ -238,8 +235,8 @@ def submit_complaint(
                 float(eff_lon) if eff_lon is not None else None,
                 priority,
                 initial_status,
-                assigned_to,
-                assigned_at,
+                None,
+                None,
                 due_at,
                 is_spam_val,
                 ml_suggested_dept,
@@ -322,23 +319,6 @@ def submit_complaint(
                 now_str,
             ),
         )
-
-        if assignee:
-            conn.execute(
-                """
-                INSERT INTO complaint_updates
-                    (complaint_id, employee_id, actor_label, field_name,
-                     old_status, new_status, old_value, new_value, source, remark, created_at)
-                VALUES (?, NULL, 'system', 'assigned_to', 'Pending', 'Pending',
-                        'Unassigned', ?, 'system', ?, ?)
-                """,
-                (
-                    complaint_id,
-                    assignee["username"],
-                    f"Auto-assigned to {assignee['username']} (fewest open complaints)",
-                    now_str,
-                ),
-            )
 
         save_prepared_images_in_conn(
             conn, actor, complaint_id, initial_status, prepared_images, now=now_str

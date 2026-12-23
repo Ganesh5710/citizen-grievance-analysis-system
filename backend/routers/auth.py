@@ -128,7 +128,12 @@ def auth_login(payload: LoginRequest, request: Request, response: Response) -> d
         )
 
     dev_id = payload.device_id or "web-browser"
-    if user.get("email") and requires_login_otp(user, device_id=dev_id):
+    if requires_login_otp(user, device_id=dev_id):
+        if not (user.get("email") or "").strip():
+            raise HTTPException(
+                status_code=403,
+                detail="Staff email OTP verification is required, but no official email is configured on this account.",
+            )
         otp_info = send_email_otp(user["email"], "login_staff", user_id=user["id"])
         challenge_token = secrets.token_urlsafe(24)
         _PENDING_STAFF_LOGINS[challenge_token] = {
@@ -238,9 +243,15 @@ def auth_confirm_password_reset(payload: PasswordResetConfirmRequest) -> dict[st
 @router.post("/change-password")
 def auth_change_password(
     payload: ChangePasswordRequest,
+    request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    updated = change_own_password(user, payload.current_password, payload.new_password)
+    updated = change_own_password(
+        user,
+        payload.current_password,
+        payload.new_password,
+        current_session_token=extract_session_token(request),
+    )
     return {"user": sanitize_user(updated), "default_pw_active": _db.has_pending_seed_password_reset()}
 
 

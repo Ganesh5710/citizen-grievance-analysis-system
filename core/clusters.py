@@ -97,28 +97,18 @@ def compute_similarity_scores(
     return ([round(float(s), 4) for s in sims], "tfidf_fallback")
 
 
-def _check_admin_jurisdiction_in_conn(conn, actor: dict, district_id: int | None, department_id: int) -> None:
-    if actor.get("role") == "super_admin":
-        a_dist = actor.get("district_id")
-        if a_dist is not None and (district_id is None or int(district_id) != int(a_dist)):
-            raise PermissionError("District Super Admin can only merge complaints inside their own district.")
-        return
-    if actor.get("role") != "admin":
+def _check_admin_jurisdiction_in_conn(
+    conn,
+    actor: dict,
+    district_id: int | None,
+    department_id: int,
+    mandal_id: int | None = None,
+) -> None:
+    if actor.get("role") not in ("admin", "super_admin"):
         raise PermissionError("Admin or Super Admin role required.")
-    j_rows = conn.execute(
-        "SELECT district_id, department_id FROM admin_jurisdictions WHERE user_id = ?",
-        (actor["id"],),
-    ).fetchall()
-    if not j_rows:
-        if district_id is not None:
-            raise PermissionError("Admin lacks jurisdiction for district complaints.")
-        return
-    if district_id is None or not any(
-        int(r["district_id"]) == int(district_id)
-        and (r["department_id"] is None or int(r["department_id"]) == int(department_id))
-        for r in j_rows
-    ):
-        raise PermissionError("You do not have jurisdiction over complaints in this district/department.")
+    from core.complaints.helpers import _assert_admin_jurisdiction
+
+    _assert_admin_jurisdiction(conn, actor, district_id, department_id, mandal_id=mandal_id)
 
 
 def find_similar_open_complaints(
@@ -537,12 +527,12 @@ def merge_complaints(
     now_str = _utc_now()
     with closing(_db.get_connection()) as conn, conn:
         pri = conn.execute(
-            "SELECT id, incident_id, department_id, district_id, status, incident_group_id, is_deleted "
+            "SELECT id, incident_id, department_id, district_id, mandal_id, status, incident_group_id, is_deleted "
             "FROM complaints WHERE id = ?",
             (int(primary_complaint_id),),
         ).fetchone()
         dup = conn.execute(
-            "SELECT id, incident_id, department_id, district_id, status, incident_group_id, is_deleted "
+            "SELECT id, incident_id, department_id, district_id, mandal_id, status, incident_group_id, is_deleted "
             "FROM complaints WHERE id = ?",
             (int(duplicate_complaint_id),),
         ).fetchone()
@@ -551,8 +541,12 @@ def merge_complaints(
         if dup is None or dup["is_deleted"]:
             raise ValueError(f"Duplicate complaint {duplicate_complaint_id} not found.")
 
-        _check_admin_jurisdiction_in_conn(conn, actor, pri["district_id"], pri["department_id"])
-        _check_admin_jurisdiction_in_conn(conn, actor, dup["district_id"], dup["department_id"])
+        _check_admin_jurisdiction_in_conn(
+            conn, actor, pri["district_id"], pri["department_id"], mandal_id=pri["mandal_id"]
+        )
+        _check_admin_jurisdiction_in_conn(
+            conn, actor, dup["district_id"], dup["department_id"], mandal_id=dup["mandal_id"]
+        )
 
         if int(pri["department_id"]) != int(dup["department_id"]):
             raise ValueError("Cannot merge complaints from different departments.")
@@ -620,13 +614,15 @@ def unmerge_complaint(actor: dict | None, complaint_id: int, reason: str) -> dic
     now_str = _utc_now()
     with closing(_db.get_connection()) as conn, conn:
         row = conn.execute(
-            "SELECT id, incident_id, department_id, district_id, status, incident_group_id, is_deleted "
+            "SELECT id, incident_id, department_id, district_id, mandal_id, status, incident_group_id, is_deleted "
             "FROM complaints WHERE id = ?",
             (int(complaint_id),),
         ).fetchone()
         if row is None or row["is_deleted"]:
             raise ValueError(f"Complaint {complaint_id} not found.")
-        _check_admin_jurisdiction_in_conn(conn, actor, row["district_id"], row["department_id"])
+        _check_admin_jurisdiction_in_conn(
+            conn, actor, row["district_id"], row["department_id"], mandal_id=row["mandal_id"]
+        )
 
         old_gid = row["incident_group_id"]
         if old_gid is None:

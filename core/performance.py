@@ -62,26 +62,59 @@ def get_performance_metrics(actor: dict | None) -> dict[str, list[dict]]:
     """
     require(actor, "assign_complaint")
 
+    role = actor.get("role") if isinstance(actor, dict) else None
+    a_dist = actor.get("district_id") if isinstance(actor, dict) else None
+    a_mandal = actor.get("mandal_id") if isinstance(actor, dict) else None
+    a_dept = actor.get("department_id") if isinstance(actor, dict) else None
+
+    emp_clauses = ["u.role = 'employee'"]
+    emp_params: list = []
+    comp_clauses = ["is_deleted = 0"]
+    comp_params: list = []
+    if role == "super_admin" and a_dist is not None:
+        emp_clauses.append("u.district_id = ?")
+        emp_params.append(int(a_dist))
+        comp_clauses.append("district_id = ?")
+        comp_params.append(int(a_dist))
+    elif role == "admin":
+        if a_dist is not None:
+            emp_clauses.append("u.district_id = ?")
+            emp_params.append(int(a_dist))
+            comp_clauses.append("district_id = ?")
+            comp_params.append(int(a_dist))
+        if a_mandal is not None:
+            emp_clauses.append("u.mandal_id = ?")
+            emp_params.append(int(a_mandal))
+            comp_clauses.append("mandal_id = ?")
+            comp_params.append(int(a_mandal))
+        if a_dept is not None:
+            emp_clauses.append("u.department_id = ?")
+            emp_params.append(int(a_dept))
+            comp_clauses.append("department_id = ?")
+            comp_params.append(int(a_dept))
+
     with closing(_db.get_connection()) as conn:
         depts = conn.execute(
             "SELECT id, name, is_active FROM departments ORDER BY id ASC"
         ).fetchall()
         emps = conn.execute(
-            """
+            f"""
             SELECT u.id, u.username, u.full_name, u.is_active,
                    COALESCE(d.name, 'Unassigned') AS department_name
             FROM users u
             LEFT JOIN departments d ON d.id = u.department_id
-            WHERE u.role = 'employee'
+            WHERE {' AND '.join(emp_clauses)}
             ORDER BY u.id ASC
-            """
+            """,
+            emp_params,
         ).fetchall()
         complaints = conn.execute(
-            """
+            f"""
             SELECT id, department_id, assigned_to, status, created_at, resolved_at, due_at, reopen_count
             FROM complaints
-            WHERE is_deleted = 0
-            """
+            WHERE {' AND '.join(comp_clauses)}
+            """,
+            comp_params,
         ).fetchall()
         fb_map = _load_feedback_map(conn)
 
